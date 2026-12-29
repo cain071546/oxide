@@ -28,7 +28,11 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   the current sorted/filtered order; dropping several files queues them in drop order; opening
   from the address bar or file picker plays that single file. Previous/Next buttons and `P` / `N`
   walk the queue, and playback auto-advances when a file ends, skipping missing/unplayable
-  entries. Explicit **Stop** ends the playback session and clears the queue. Viewed progress is
+  entries. The transport bar's **speed button** cycles playback rate (0.5×–2×, pitch-preserved
+  via `atempo`), **shuffle** plays the queue in a random order (turning it off restores the
+  original order, keeping the current item), and **repeat** cycles off → all → one. Seeking and
+  speed changes keep the paused state when paused. Explicit **Stop** ends the playback session
+  and clears the queue. Viewed progress is
   saved in `library.db` every 5 seconds and on pause, stop, seek and natural end; reopening a
   long film resumes where you left off (after the first 5 s and outside the last 15 s), and
   finishing clears the resume point.
@@ -37,15 +41,16 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   toggles it while playing) fills the screen; `Esc` returns to the window. A single click on the
   picture toggles pause. In fullscreen only the transport bar remains, and it fades away after
   2.5 s of pointer inactivity (the hidden bar's space is reserved so the picture does not jump).
-- **Subtitles** — each folder is searched for `.srt` / `.vtt` sidecars when a file opens, ranked
-  exact stem (`<stem>.srt`) → `<stem>.<language>.srt` (English variants first) → other subtitles
-  in the folder. An exact-stem or same-stem language match is auto-selected; unrelated subtitles
-  that merely share the folder stay available in the picker but are never picked for you. SRT and
-  WebVTT are parsed (UTF-8, or UTF-16 with a byte-order mark). The **Subs** picker switches tracks
-  or turns them off; **Load subtitle file…** lets you pick any subtitle file yourself. While a
-  track is active, the `−` / `+` buttons (or `[` / `]`) shift subtitle timing in 0.1 s steps
-  (±60 s) to fix out-of-sync subtitles. Cues are overlaid over the picture, scaled to the picture
-  height.
+- **Subtitles** — each folder is searched for `.srt` / `.vtt` / `.ass` / `.ssa` sidecars when a
+  file opens, ranked exact stem (`<stem>.srt`) → `<stem>.<language>.srt` (English variants first)
+  → other subtitles in the folder. An exact-stem or same-stem language match is auto-selected;
+  unrelated subtitles that merely share the folder stay available in the picker but are never
+  picked for you. SRT, WebVTT and ASS/SSA are parsed (UTF-8, or UTF-16 with a byte-order mark;
+  ASS override tags are stripped and `\N` becomes a line break). The **Subs** picker switches
+  tracks or turns them off; **Load subtitle file…** lets you pick any subtitle file yourself, as
+  does dropping one onto the playing video. While a track is active, the `−` / `+` buttons (or
+  `[` / `]`) shift subtitle timing in 0.1 s steps (±60 s) to fix out-of-sync subtitles. Cues are
+  overlaid over the picture, scaled to the picture height.
 - **Audio tracks** — for files with more than one audio stream, an **Audio** picker lists every
   track (title/language, codec, channels, sample rate). Switching tracks restarts the audio
   sidecar on the chosen stream at the current position, keeping the play/pause state.
@@ -54,7 +59,9 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   details, duration, state pill and the full transport/seek bar.
 - **Library** — "Scan folder…" walks a folder, probes files with `ffprobe`, merges metadata from
   Kodi-style `.nfo` sidecars and embedded container tags, and stores entries in SQLite
-  (`%APPDATA%\Oxide\library.db`). **Rescan** refreshes changed files and drops missing ones.
+  (`%APPDATA%\Oxide\library.db`). **Rescan** refreshes changed files (including edits to `.nfo`
+  sidecars alone) and drops missing ones; symlinked files and folders inside a scanned tree are
+  followed.
   Scans and rescans run on a background thread with progress and a Cancel button (the window
   stays responsive), and dropping a folder scans it. The header has search (`/` focuses it), kind
   filter chips (**All**, **Movies**, **Episodes**, **Audio**) and sorting by **Title**, **Year
@@ -90,11 +97,13 @@ While something is loaded (ignored while typing in a text field):
 - `↑` / `↓` volume up/down in 5% steps
 - `M` mute / unmute
 - `N` / `P` next/previous queue item (`P` restarts the current item after 3 s into it)
+- `Home` / `End` seek to the start / end of the current item
 - `F` / `F11` fullscreen, `Esc` leaves fullscreen
 - `[` / `]` subtitle delay −/+ 0.1 s while a subtitle track is selected
+- `Ctrl+O` open a media file… (anywhere)
 - Single click on the picture: play/pause; double-click: fullscreen
 
-In the library: `/` focuses the search box.
+In the library: `/` or `Ctrl+F` focuses the search box.
 
 ## TMDB scraper (opt-in)
 
@@ -147,12 +156,14 @@ decode/render hot paths.
 
 ## Tests
 
-`cargo test --workspace` — sidecar video + audio decode (including transactional seek), subtitle
-parsing/discovery, NFO parsing, embedded-tag probing, SQLite store and scanner tests against
-fixtures in `tools/testMedia/`, scraper tests (matching, NFO round-trip, DB migration, and a full
-HTTP scrape against a loopback TMDB mock), and UI-side tests (poster cache/worker, virtualized
-library rendering, Now Playing cover loading, playback queue, transactional Next/auto-advance
-failure handling, resume thresholds and subtitle delay). The optional live smoke
+`cargo test --workspace` — sidecar video + audio decode (including transactional seek and
+playback-speed), subtitle parsing/discovery (SRT/WebVTT/ASS), NFO parsing, embedded-tag probing,
+SQLite store and scanner tests (including NFO-only edits, symlinks and cancellation) against
+fixtures in `tools/testMedia/`, scraper tests (matching, NFO round-trip, DB migration, atomic
+sidecar writes, and a full HTTP scrape against a loopback TMDB mock), and UI-side tests (poster
+cache/worker, virtualized library rendering, Now Playing cover loading, playback queue,
+shuffle/repeat, transactional Next/auto-advance failure handling, paused seek/speed changes,
+dropped subtitles, resume thresholds and subtitle delay). The optional live smoke
 test hits the real TMDB API and is ignored by default:
 
 ```

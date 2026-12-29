@@ -297,6 +297,8 @@ enum Icon {
     Key,
     Warning,
     Cc,
+    Repeat,
+    Shuffle,
 }
 
 /// Paint `icon` centred in `rect`, scaled to the smaller side.
@@ -485,6 +487,20 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
                 Rounding::same(w * 0.03),
                 color,
             );
+        }
+        Icon::Repeat => {
+            // Two horizontal arrows chasing each other in a loop.
+            line(vec![p(0.16, 0.34), p(0.78, 0.34)]);
+            poly(vec![p(0.68, 0.22), p(0.88, 0.34), p(0.68, 0.46)]);
+            line(vec![p(0.84, 0.66), p(0.22, 0.66)]);
+            poly(vec![p(0.32, 0.54), p(0.12, 0.66), p(0.32, 0.78)]);
+        }
+        Icon::Shuffle => {
+            // Two crossing arrows.
+            line(vec![p(0.12, 0.28), p(0.74, 0.72)]);
+            poly(vec![p(0.62, 0.58), p(0.88, 0.74), p(0.74, 0.46)]);
+            line(vec![p(0.12, 0.72), p(0.74, 0.28)]);
+            poly(vec![p(0.62, 0.42), p(0.88, 0.26), p(0.74, 0.54)]);
         }
     }
 }
@@ -1340,6 +1356,41 @@ enum Surface {
     Audio,
 }
 
+/// Repeat behaviour at the end of a track / the queue.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    /// Next mode when the Repeat button is clicked (Off → All → One → Off).
+    fn next(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "Repeat off",
+            RepeatMode::All => "Repeat all",
+            RepeatMode::One => "Repeat one",
+        }
+    }
+}
+
+/// Saved pre-shuffle queue so turning shuffle off restores the original
+/// order. `map[new_pos]` is the index that item had in `before`.
+struct ShuffleState {
+    before: Vec<PathBuf>,
+    map: Vec<usize>,
+}
+
 /// Result of stepping through the queue while skipping unplayable files.
 enum QueueStep {
     /// A queued item opened.
@@ -1459,6 +1510,17 @@ struct App {
     queue: Vec<PathBuf>,
     /// Index of the item in `queue` currently loaded.
     queue_pos: usize,
+    /// Playback rate (1.0 = normal), cycled through [`SPEED_PRESETS`] by the
+    /// transport-bar speed button and persisted across sessions.
+    speed: f64,
+    /// Repeat mode (transport-bar toggle; cycles Off → All → One).
+    repeat_mode: RepeatMode,
+    /// Whether the queue plays in shuffled order. The flag applies to
+    /// queues built while it is on; [`App::stop_from_user`] keeps the flag
+    /// but drops the saved unshuffle state along with the queue.
+    shuffle: bool,
+    /// Original queue + index map while `shuffle` has reordered `queue`.
+    shuffle_state: Option<ShuffleState>,
     /// Last time playback progress was written to the library settings.
     last_progress_save: Instant,
     /// Poster file resolved for each media path (`None` = folder has no art).
@@ -1559,6 +1621,10 @@ impl Default for App {
             audio_track_sel: 0,
             queue: Vec::new(),
             queue_pos: 0,
+            speed: 1.0,
+            repeat_mode: RepeatMode::Off,
+            shuffle: false,
+            shuffle_state: None,
             last_progress_save: Instant::now(),
             poster_paths: HashMap::new(),
             poster_textures: HashMap::new(),
@@ -1599,6 +1665,15 @@ impl Default for App {
                 if let Ok(Some(saved)) = lib.setting("volume") {
                     if let Ok(v) = saved.trim().parse::<f32>() {
                         app.volume = v.clamp(0.0, 1.0);
+                    }
+                }
+                // Restore the persisted playback speed (sanitised like the
+                // core sidecars: finite, clamped to 0.25×–4×).
+                if let Ok(Some(saved)) = lib.setting("speed") {
+                    if let Ok(v) = saved.trim().parse::<f64>() {
+                        if v.is_finite() && v > 0.0 {
+                            app.speed = v.clamp(0.25, 4.0);
+                        }
                     }
                 }
                 app.library = Some(lib);
@@ -1693,15 +1768,13 @@ impl App {
     /// "Browse…" file picker shared by the top bar and the empty-library
     /// screen: pick a media file and play it.
     fn pick_and_open_file(&mut self, ctx: &egui::Context) {
+        // Single source of truth: the core scanner's extension lists, so
+        // the picker can never drift from what a folder scan accepts
+        // (it previously omitted e.g. ogv/vob that scans happily ingest).
+        let mut exts: Vec<&str> = library::VIDEO_EXTS.to_vec();
+        exts.extend_from_slice(library::AUDIO_EXTS);
         if let Some(file) = rfd::FileDialog::new()
-            .add_filter(
-                "Media",
-                &[
-                    "mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v", "mpg", "mpeg", "ts",
-                    "flv", "3g2", "3gp", "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac",
-                    "wma", "aiff", "alac",
-                ],
-            )
+            .add_filter("Media", &exts)
             .pick_file()
         {
             self.path_input = file.to_string_lossy().into_owned();
@@ -1754,6 +1827,13 @@ impl App {
             self.status = "FFmpeg not found — needed to probe files while scanning".into();
             return;
         };
+        if bin.ffprobe.is_none() {
+            // Without ffprobe every probed file would fail identically;
+            // say so up front instead of scanning to an all-errors report.
+            self.status =
+                "FFmpeg found without ffprobe — scanning needs ffprobe next to ffmpeg".into();
+            return;
+        }
         let ctx = self.last_ctx.clone();
         self.spawn_scan(kind, bin, label, &ctx);
     }
@@ -1831,7 +1911,9 @@ impl App {
             }
         }
         if let Some(result) = done {
-            let job = self.scan_job.take().expect("job present");
+            let Some(job) = self.scan_job.take() else {
+                return;
+            };
             self.refresh_library();
             self.status = match result {
                 Ok(report) => {
@@ -2611,16 +2693,24 @@ impl App {
         };
     }
 
-    /// Let the user pick their own subtitle file (.srt/.vtt), add it to the
-    /// track list, and select it.
+    /// Let the user pick their own subtitle file (.srt/.vtt/.ass/.ssa), add
+    /// it to the track list, and select it.
     fn pick_subtitle_file(&mut self) {
         let Some(file) = rfd::FileDialog::new()
             .set_title("Choose a subtitle file")
-            .add_filter("Subtitles", &["srt", "vtt"])
+            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
             .pick_file()
         else {
             return;
         };
+        self.add_subtitle_path(&file);
+    }
+
+    /// Add `file` to the subtitle track list (if new), select it and load
+    /// its cues. Shared by the file picker and dropping a subtitle onto a
+    /// playing video.
+    fn add_subtitle_path(&mut self, file: &Path) {
+        let file = file.to_path_buf();
         let label = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2666,6 +2756,7 @@ impl App {
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
         let prev_queue = std::mem::take(&mut self.queue);
         let prev_pos = self.queue_pos;
+        let prev_shuffle_state = self.shuffle_state.take();
         self.queue = vec![path.to_path_buf()];
         self.queue_pos = 0;
         if let Err(e) = self.open_current(ctx) {
@@ -2673,6 +2764,7 @@ impl App {
             if self.info.is_some() {
                 self.queue = prev_queue;
                 self.queue_pos = prev_pos;
+                self.shuffle_state = prev_shuffle_state;
             }
         }
     }
@@ -2686,13 +2778,18 @@ impl App {
         let start = start.min(queue.len() - 1);
         let prev_queue = std::mem::take(&mut self.queue);
         let prev_pos = self.queue_pos;
+        let prev_shuffle_state = self.shuffle_state.take();
         self.queue = queue;
         self.queue_pos = start;
+        if self.shuffle && self.queue.len() > 1 {
+            self.shuffle_current_queue(shuffle_seed());
+        }
         if let Err(e) = self.open_current(ctx) {
             self.status = e;
             if self.info.is_some() {
                 self.queue = prev_queue;
                 self.queue_pos = prev_pos;
+                self.shuffle_state = prev_shuffle_state;
             }
         }
     }
@@ -2754,6 +2851,12 @@ impl App {
         let info = decode::probe::probe(path, &bin);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if !info.has_video && !info.has_audio {
+            if bin.ffprobe.is_none() {
+                return Err(
+                    "ffmpeg was found without ffprobe — Oxide needs ffprobe to probe media"
+                        .into(),
+                );
+            }
             return Err(format!("No playable streams in {name}"));
         }
         if info.has_video && (info.width == 0 || info.height == 0) {
@@ -2779,6 +2882,7 @@ impl App {
                 info.fps,
                 resume,
                 VIDEO_HWACCEL,
+                self.speed,
             ) {
                 Ok(d) => Some(d),
                 Err(e) => return Err(format!("Decoder failed: {e}")),
@@ -2788,20 +2892,23 @@ impl App {
         };
 
         // Audio sidecar (when the file has an audio stream). On a video file an
-        // audio failure is non-fatal: the picture still plays. Open it paused
-        // so it cannot overlap the outgoing stream before the swap below.
+        // audio failure is non-fatal: the picture still plays. Open it
+        // *paused* (open_paused, not open-then-pause) so the new file cannot
+        // blip over the outgoing stream before the swap below, and apply the
+        // effective volume — a muted session must stay silent on the new
+        // file instead of jumping to the pre-mute level.
         let mut audio_note = String::new();
         let mut audio = if info.has_audio {
-            match AudioPlayer::open(
+            match AudioPlayer::open_paused(
                 path,
                 &bin,
                 info.duration,
                 resume,
                 info.audio_tracks.first().map(|t| t.index),
+                self.speed,
             ) {
                 Ok(mut a) => {
-                    a.set_volume(self.volume);
-                    a.pause();
+                    a.set_volume(effective_volume(self.volume, self.muted));
                     Some(a)
                 }
                 Err(e) => {
@@ -2823,7 +2930,7 @@ impl App {
             a.play();
         }
         let start_at = resume.unwrap_or(0.0);
-        self.frame_dur = info.frame_duration();
+        self.frame_dur = scaled_frame_dur(&info, self.speed);
         self.surface = if info.has_video { Surface::Video } else { Surface::Audio };
         self.info = Some(info);
         self.decoder = decoder;
@@ -2855,7 +2962,10 @@ impl App {
     }
 
     /// Act on files dropped onto the window this frame: media files are queued
-    /// and played in drop order, a folder is scanned into the library.
+    /// and played in drop order, a folder is scanned into the library, and a
+    /// subtitle file dropped onto a playing video is loaded onto it (the
+    /// behaviour every other player has; previously it tried to *play* the
+    /// .srt and failed).
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2864,15 +2974,39 @@ impl App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if let Some(path) = dropped.first() {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut subtitles: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for path in dropped {
             if path.is_dir() {
-                self.scan_folder(path);
-            } else {
-                let files: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file()).collect();
-                if !files.is_empty() {
-                    self.open_queued(ctx, files, 0);
-                }
+                folders.push(path);
+            } else if path.is_file() && is_subtitle_path(&path) {
+                subtitles.push(path);
+            } else if path.is_file() {
+                files.push(path);
             }
+        }
+        // A subtitle dropped with media is meant for the playing/opening
+        // film: apply it after any new playback starts (or immediately when
+        // media is already loaded and no new file was dropped).
+        let pending_sub = subtitles.first().cloned();
+        if !files.is_empty() {
+            self.open_queued(ctx, files, 0);
+        }
+        if let Some(sub) = pending_sub {
+            if self.info.is_some() {
+                self.add_subtitle_path(&sub);
+            } else {
+                self.status =
+                    "Subtitle dropped with nothing playing — play a file first, then drop it."
+                        .into();
+            }
+        }
+        if let Some(folder) = folders.first() {
+            self.scan_folder(folder);
         }
     }
 
@@ -2914,6 +3048,7 @@ impl App {
         self.stop_playback();
         self.queue.clear();
         self.queue_pos = 0;
+        self.shuffle_state = None;
     }
 
     /// Write (or clear, when not worth resuming) the playback position of
@@ -2951,6 +3086,26 @@ impl App {
             self.persist_progress(&info.path, 0.0, 0.0, true);
         }
         self.last_progress_save = Instant::now();
+        // Repeat-one: restart this item instead of advancing. (The wall
+        // clock is still armed — finish_playback does not clear it — so
+        // the seek respawns in the playing state, like Replay.)
+        if self.repeat_mode == RepeatMode::One && self.info.is_some() {
+            let name = self
+                .info
+                .as_ref()
+                .and_then(|i| i.path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match self.seek_to(0.0) {
+                Ok(()) => {
+                    self.status = format!("Repeat one — {name}");
+                    return;
+                }
+                Err(e) => {
+                    self.status = format!("Repeat failed ({e}) — advancing instead.");
+                }
+            }
+        }
         match self.advance_to_next(ctx) {
             QueueStep::Started => {}
             QueueStep::EndOfQueue => self.status = "Playback ended.".into(),
@@ -2966,9 +3121,18 @@ impl App {
     fn advance_to_next(&mut self, ctx: &egui::Context) -> QueueStep {
         let original = self.queue_pos;
         let mut last_error = None;
-        let mut pos = original;
-        while pos + 1 < self.queue.len() {
-            pos += 1;
+        // Forward candidates first; with Repeat-all the search wraps to
+        // the start of the queue (ending with the current item itself, so
+        // a one-item queue restarts). Every candidate is tried at most
+        // once, so an all-broken queue cannot loop forever.
+        let mut candidates: Vec<usize> = ((original + 1)..self.queue.len()).collect();
+        if self.repeat_mode == RepeatMode::All && !self.queue.is_empty() {
+            candidates.extend(0..=original.min(self.queue.len() - 1));
+        }
+        for pos in candidates {
+            if pos >= self.queue.len() {
+                continue;
+            }
             self.queue_pos = pos;
             match self.open_current(ctx) {
                 Ok(()) => return QueueStep::Started,
@@ -2979,6 +3143,54 @@ impl App {
         match last_error {
             Some(e) => QueueStep::Failed(e),
             None => QueueStep::EndOfQueue,
+        }
+    }
+
+    /// Reorder `queue` with the permutation from [`shuffled_indices`],
+    /// keeping the currently loaded item current, and remember the
+    /// original order for [`App::unshuffle_current_queue`].
+    fn shuffle_current_queue(&mut self, seed: u64) {
+        if self.queue.len() < 2 {
+            self.shuffle_state = None;
+            return;
+        }
+        let before = self.queue.clone();
+        let old_pos = self.queue_pos.min(before.len() - 1);
+        let map = shuffled_indices(before.len(), seed);
+        self.queue = map.iter().map(|&old| before[old].clone()).collect();
+        self.queue_pos = map.iter().position(|&old| old == old_pos).unwrap_or(0);
+        self.shuffle_state = Some(ShuffleState { before, map });
+    }
+
+    /// Restore the queue order saved by [`App::shuffle_current_queue`],
+    /// keeping the currently loaded item current (by identity of its
+    /// pre-shuffle index, so duplicate paths are handled correctly).
+    fn unshuffle_current_queue(&mut self) {
+        let Some(state) = self.shuffle_state.take() else {
+            return;
+        };
+        let current_old = state.map.get(self.queue_pos).copied();
+        self.queue = state.before;
+        self.queue_pos = match current_old {
+            Some(old) if old < self.queue.len() => old,
+            _ => self.queue_pos.min(self.queue.len().saturating_sub(1)),
+        };
+    }
+
+    /// Toggle shuffle mode: reorders the current queue (restoring the
+    /// original order when turned back off) and applies to queues built
+    /// afterwards while on.
+    fn toggle_shuffle(&mut self) {
+        if self.shuffle {
+            self.shuffle = false;
+            self.unshuffle_current_queue();
+            self.status = "Shuffle off.".into();
+        } else {
+            self.shuffle = true;
+            if self.queue.len() > 1 {
+                self.shuffle_current_queue(shuffle_seed());
+            }
+            self.status = "Shuffle on.".into();
         }
     }
 
@@ -3058,19 +3270,73 @@ impl App {
         }
     }
 
-    /// Seek to `t` seconds by relaunching the sidecar(s) from that offset.
+    /// Seek to `t` seconds by relaunching the sidecar(s) from that offset
+    /// at the current playback speed.
+    fn seek_to(&mut self, t: f64) -> Result<(), String> {
+        let speed = self.speed;
+        self.respawn_at(t, speed)?;
+        self.status = format!("Seeked to {}", fmt_secs(t.max(0.0)));
+        Ok(())
+    }
+
+    /// Change the playback speed, restarting the sidecars at the current
+    /// position. With nothing loaded it only records the rate for the next
+    /// file. On failure the previous rate stays in effect everywhere.
+    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
+        let speed = sanitize_ui_speed(speed);
+        if self.info.is_none() {
+            self.speed = speed;
+            self.save_speed_setting();
+            return Ok(());
+        }
+        if (self.speed - speed).abs() < f64::EPSILON {
+            return Ok(());
+        }
+        let t = self.elapsed_secs();
+        self.respawn_at(t, speed)?;
+        self.speed = speed;
+        self.save_speed_setting();
+        self.status = format!("Speed {}", speed_label(speed));
+        Ok(())
+    }
+
+    /// Cycle to the next preset speed (transport-bar speed button).
+    fn cycle_speed(&mut self) {
+        let target = next_speed(self.speed);
+        if let Err(e) = self.set_speed(target) {
+            self.status = format!("Speed change failed: {e}");
+        }
+    }
+
+    /// Persist the current speed in the library settings table.
+    fn save_speed_setting(&mut self) {
+        if let Some(lib) = self.library.as_mut() {
+            let _ = lib.set_setting("speed", &format!("{:.3}", self.speed));
+        }
+    }
+
+    /// Relaunch both sidecars at media position `t` and rate `speed`,
+    /// keeping the current play/pause state.
     ///
     /// Transactional: both replacement sidecars are spawned before the old
     /// ones are torn down, so a failure on either stream leaves the current
-    /// playback (both streams, anchors and clock) exactly as it was.
-    fn seek_to(&mut self, t: f64) -> Result<(), String> {
+    /// playback (both streams, anchors, clock and — for speed changes —
+    /// the running rate) exactly as it was. Seeking while paused stays
+    /// paused (previously every seek forced playback to resume, so
+    /// scrubbing a paused film unexpectedly started it); only a session
+    /// whose clock is armed counts as playing, which also covers Replay
+    /// and repeat-one after `finish_playback` set `playing = false` but
+    /// left the clock armed.
+    fn respawn_at(&mut self, t: f64, speed: f64) -> Result<(), String> {
         let Some(info) = self.info.clone() else {
             return Err("nothing loaded".into());
         };
         let Some(bin) = decode::resolve() else {
             return Err("FFmpeg not found".into());
         };
-        let t = t.max(0.0);
+        let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let speed = sanitize_ui_speed(speed);
+        let was_playing = self.clock.is_some();
 
         // Spawn the replacement video decoder first, without touching the
         // running one.
@@ -3084,6 +3350,7 @@ impl App {
                     info.fps,
                     Some(t),
                     VIDEO_HWACCEL,
+                    speed,
                 )
                 .map_err(|e| format!("video seek failed: {e}"))?,
             )
@@ -3091,17 +3358,29 @@ impl App {
             None
         };
 
-        // `AudioPlayer::seek_to` is transactional internally (spawns the new
-        // sidecar before replacing the old one), so on failure we only need
-        // to drop the freshly opened video decoder.
+        // Audio respawn is transactional internally (seek at the same rate,
+        // or a rate switch that rolls back on failure), and it preserves
+        // its own play/pause state — so on failure we only need to drop
+        // the freshly opened video decoder. Note the audio player tracks
+        // `self.playing` via play()/pause(), which toggle_play keeps in
+        // sync with the clock, so no explicit play() here: forcing play
+        // would un-pause a paused seek.
         if let Some(audio) = self.audio.as_mut() {
-            if let Err(e) = audio.seek_to(t) {
+            if let Err(e) = audio.seek_to_at_speed(t, speed) {
                 if let Some(mut dec) = new_decoder {
                     dec.stop();
                 }
                 return Err(format!("audio seek failed: {e}"));
             }
-            audio.play();
+            // Sync the sink to the App-level state: after finish_playback
+            // the audio was paused at EOF while the App clock stayed
+            // armed, so "preserve the sink's own flag" would leave Replay
+            // and repeat-one silent. play()/pause() are idempotent.
+            if was_playing {
+                audio.play();
+            } else {
+                audio.pause();
+            }
         }
 
         // Both streams are live at `t`: swap them in (the texture stays
@@ -3111,16 +3390,21 @@ impl App {
         }
         self.decoder = new_decoder;
 
-        self.clock = Some(Instant::now());
+        self.frame_dur = scaled_frame_dur(&info, speed);
         self.paused_at = t;
         self.anchor = t;
         self.shown = 0;
         self.ended = false;
-        self.playing = true;
+        if was_playing {
+            self.clock = Some(Instant::now());
+            self.playing = true;
+        } else {
+            self.clock = None;
+            self.playing = false;
+        }
         let total = info.duration.map(|d| d.as_secs_f64()).unwrap_or(0.0);
         self.persist_progress(&info.path, t, total, false);
         self.last_progress_save = Instant::now();
-        self.status = format!("Seeked to {}", fmt_secs(t));
         Ok(())
     }
 
@@ -3206,6 +3490,18 @@ impl App {
                 self.adjust_subtitle_delay(0.1);
             }
         }
+        // Home/End: start / end of the current item (End only when the
+        // duration is known; seeking to an unknown "end" is meaningless).
+        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            if let Err(e) = self.seek_to(0.0) {
+                self.status = format!("Seek error: {e}");
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::End)) && total > 0.0 {
+            if let Err(e) = self.seek_to(total) {
+                self.status = format!("Seek error: {e}");
+            }
+        }
     }
 
     /// Shift the subtitle timing by `delta` seconds (snapped to 0.1 s,
@@ -3269,6 +3565,7 @@ impl App {
             info.fps,
             Some(self.anchor),
             None,
+            self.speed,
         ) {
             Ok(dec) => {
                 if let Some(mut old) = self.decoder.take() {
@@ -3462,6 +3759,17 @@ impl eframe::App for App {
             self.set_fullscreen(ctx, false);
         }
         self.player_shortcuts(ctx);
+        // Ctrl+O opens a file picker anywhere; Ctrl+F focuses library
+        // search while browsing. Command-key combos are honoured even
+        // while a text field has keyboard focus (browser convention).
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+            self.pick_and_open_file(ctx);
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+            && matches!(self.surface, Surface::Idle)
+        {
+            self.search_focus_pending = true;
+        }
         // `/` focuses the library search (browser-style) when browsing.
         if !ctx.wants_keyboard_input()
             && matches!(self.surface, Surface::Idle)
@@ -3585,6 +3893,20 @@ impl eframe::App for App {
         if desired_title != self.window_title {
             self.window_title = desired_title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        }
+    }
+
+    /// Graceful close (window X / quit): flush the exact playback position
+    /// instead of losing up to a whole 5-second save interval. (A hard
+    /// crash still relies on the periodic saves in `step_playback`.)
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_current_progress();
+        self.save_volume_setting();
+        if let Some(mut dec) = self.decoder.take() {
+            dec.stop();
+        }
+        if let Some(mut audio) = self.audio.take() {
+            audio.stop();
         }
     }
 }
@@ -3977,7 +4299,9 @@ impl App {
                     }
                     play_resp.on_hover_text(play_tip);
 
-                    let next_enabled = has_media && self.queue_pos + 1 < self.queue.len();
+                    let next_enabled = has_media
+                        && (self.queue_pos + 1 < self.queue.len()
+                            || (self.repeat_mode == RepeatMode::All && !self.queue.is_empty()));
                     let next_resp =
                         icon_button(ui, Icon::Next, 34.0, BtnKind::Secondary, next_enabled);
                     if next_resp.clicked() {
@@ -4011,6 +4335,61 @@ impl App {
                     } else {
                         "Fullscreen (F11)"
                     });
+
+                    // Playback speed: click cycles the presets
+                    // (0.5× → 0.75× → 1× → 1.25× → 1.5× → 2×). Audio keeps
+                    // its pitch (atempo); the rate persists across sessions.
+                    let speed_resp = button(
+                        ui,
+                        &speed_label(self.speed),
+                        None,
+                        if (self.speed - 1.0).abs() > f64::EPSILON {
+                            BtnKind::Toggle(true)
+                        } else {
+                            BtnKind::Secondary
+                        },
+                        has_media,
+                    );
+                    if speed_resp.clicked() {
+                        self.cycle_speed();
+                    }
+                    speed_resp.on_hover_text("Playback speed — click to cycle");
+
+                    let shuffle_resp = icon_button(
+                        ui,
+                        Icon::Shuffle,
+                        34.0,
+                        BtnKind::Toggle(self.shuffle),
+                        true,
+                    );
+                    if shuffle_resp.clicked() {
+                        self.toggle_shuffle();
+                    }
+                    shuffle_resp.on_hover_text(if self.shuffle {
+                        "Shuffle on — click for queue order"
+                    } else {
+                        "Shuffle queue"
+                    });
+
+                    let repeat_resp = icon_button(
+                        ui,
+                        Icon::Repeat,
+                        34.0,
+                        BtnKind::Toggle(self.repeat_mode != RepeatMode::Off),
+                        true,
+                    );
+                    if repeat_resp.clicked() {
+                        self.repeat_mode = self.repeat_mode.next();
+                        self.status = format!("{}: {}.", self.repeat_mode.label(), match self.repeat_mode {
+                            RepeatMode::Off => "off",
+                            RepeatMode::All => "whole queue",
+                            RepeatMode::One => "this item",
+                        });
+                    }
+                    repeat_resp.on_hover_text(format!(
+                        "{} — click to change (off → all → one)",
+                        self.repeat_mode.label()
+                    ));
 
                     let (sep, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
                     ui.painter().rect_filled(sep, Rounding::ZERO, BORDER);
@@ -5329,12 +5708,14 @@ impl App {
             }
         }
         while self.poster_textures.len() > POSTER_CACHE_MAX {
+            // Textures without a last-used stamp (defensive: every insert
+            // path sets one today) count as oldest instead of making the
+            // loop give up with the cache still over capacity.
             let oldest = self
-                .poster_last_used
-                .iter()
-                .filter(|(k, _)| self.poster_textures.contains_key(*k))
-                .min_by_key(|(_, used)| *used)
-                .map(|(k, _)| k.clone());
+                .poster_textures
+                .keys()
+                .min_by_key(|k| self.poster_last_used.get(*k).copied().unwrap_or(0))
+                .cloned();
             match oldest {
                 Some(path) => {
                     self.poster_textures.remove(&path);
@@ -6063,6 +6444,111 @@ fn resolution_class(width: u32, height: u32) -> String {
         width.min(height)
     };
     format!("{short}p")
+}
+
+/// Playback-speed presets cycled by the transport-bar speed button.
+const SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Normalise a UI playback speed (mirrors the core sanitiser): preset
+/// values pass through, anything else finite is clamped to 0.25×–4× and
+/// non-finite/non-positive becomes 1.0, so a corrupt persisted setting
+/// can never wedge the sidecars.
+fn sanitize_ui_speed(speed: f64) -> f64 {
+    if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// The next preset above `current` (wrapping to the slowest), so the
+/// speed button always lands on a preset even from a restored value.
+fn next_speed(current: f64) -> f64 {
+    let current = sanitize_ui_speed(current);
+    for preset in SPEED_PRESETS {
+        if preset > current + f64::EPSILON {
+            return preset;
+        }
+    }
+    SPEED_PRESETS[0]
+}
+
+/// Compact speed label for the transport bar (`1×`, `1.25×`, `0.5×`).
+fn speed_label(speed: f64) -> String {
+    let speed = sanitize_ui_speed(speed);
+    if (speed - speed.round()).abs() < f64::EPSILON {
+        format!("{}×", speed.round() as i64)
+    } else {
+        let text = format!("{speed:.2}").trim_end_matches('0').to_string();
+        format!("{text}×")
+    }
+}
+
+/// Frame duration at a playback rate: the media's frame interval divided
+/// by the rate the sidecars actually deliver frames at.
+fn scaled_frame_dur(info: &MediaInfo, speed: f64) -> Duration {
+    info.frame_duration().div_f64(sanitize_ui_speed(speed))
+}
+
+/// Volume to push to a freshly opened audio sink: the chosen level, or
+/// silence while muted. (Opening a new file while muted used to play at
+/// the pre-mute level because only `self.volume` was applied.)
+fn effective_volume(volume: f32, muted: bool) -> f32 {
+    if muted {
+        0.0
+    } else if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Whether `path` looks like a subtitle sidecar (by extension).
+fn is_subtitle_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .map(|e| matches!(e.as_str(), "srt" | "vtt" | "ass" | "ssa"))
+        .unwrap_or(false)
+}
+
+/// A permutation of `0..len` from a Fisher–Yates shuffle driven by a
+/// xorshift64* PRNG seeded with `seed` (no `rand` dependency for one
+/// shuffle). `result[new_pos]` is the old index now at `new_pos`.
+/// Deterministic for a given seed, which the tests rely on.
+fn shuffled_indices(len: usize, seed: u64) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..len).collect();
+    if len < 2 {
+        return indices;
+    }
+    // xorshift64* — decorrelate a possibly small/round seed first.
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    if state == 0 {
+        state = 0x2545_F491_4F6C_DD1D;
+    }
+    let mut next_u64 = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for i in (1..len).rev() {
+        let j = (next_u64() % (i as u64 + 1)) as usize;
+        indices.swap(i, j);
+    }
+    indices
+}
+
+/// Non-cryptographic seed for queue shuffles: wall-clock nanos mixed with
+/// the process id and a monotonic counter, so consecutive shuffles differ
+/// even within the same nanosecond tick.
+fn shuffle_seed() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Number of frames that should have been displayed `session_secs` after the
@@ -7240,5 +7726,198 @@ mod tests {
             .flatten()
             .count();
         assert_eq!(cached, 1, "thumbnail cached on disk");
+    }
+
+    #[test]
+    fn speed_helpers_and_effective_volume_behave() {
+        assert_eq!(next_speed(1.0), 1.25);
+        assert_eq!(next_speed(0.5), 0.75);
+        assert_eq!(next_speed(2.0), 0.5, "wraps past the fastest preset");
+        assert_eq!(next_speed(1.1), 1.25, "restored off-preset rounds up");
+        assert_eq!(next_speed(f64::NAN), 1.25, "garbage sanitises to 1x first");
+        assert_eq!(speed_label(1.0), "1×");
+        assert_eq!(speed_label(1.25), "1.25×");
+        assert_eq!(speed_label(0.50), "0.5×");
+        assert_eq!(speed_label(2.0), "2×");
+        assert_eq!(sanitize_ui_speed(0.0), 1.0);
+        assert_eq!(sanitize_ui_speed(99.0), 4.0);
+
+        // Muted sessions must open new files silently.
+        assert_eq!(effective_volume(0.8, true), 0.0);
+        assert_eq!(effective_volume(0.8, false), 0.8);
+        assert_eq!(effective_volume(f32::NAN, false), 0.0);
+
+        // Repeat cycles Off -> All -> One -> Off.
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+
+        // Subtitle drops are recognised by extension, case-insensitively.
+        assert!(is_subtitle_path(Path::new("a/b/Clean.Ass")));
+        assert!(is_subtitle_path(Path::new("a/b/x.SSA")));
+        assert!(!is_subtitle_path(Path::new("a/b/movie.mp4")));
+    }
+
+    #[test]
+    fn shuffle_permutation_is_deterministic_and_toggle_restores_order() {
+        let perm = shuffled_indices(16, 42);
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..16).collect::<Vec<_>>(), "still a permutation");
+        assert_eq!(perm, shuffled_indices(16, 42), "same seed, same order");
+        assert_ne!(perm, (0..16).collect::<Vec<_>>(), "actually shuffled");
+        assert_eq!(shuffled_indices(1, 7), vec![0]);
+        assert!(shuffled_indices(0, 7).is_empty());
+
+        let queue: Vec<PathBuf> = (0..6).map(|i| PathBuf::from(format!("C:/v/{i}.mp4"))).collect();
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        app.queue = queue.clone();
+        app.queue_pos = 2;
+        app.shuffle_current_queue(1234);
+        assert_eq!(app.queue.len(), 6);
+        let mut shuffled_sorted = app.queue.clone();
+        shuffled_sorted.sort();
+        let mut original_sorted = queue.clone();
+        original_sorted.sort();
+        assert_eq!(shuffled_sorted, original_sorted, "same items, new order");
+        assert_eq!(
+            app.queue[app.queue_pos],
+            queue[2],
+            "current item stays current through the shuffle"
+        );
+        app.unshuffle_current_queue();
+        assert_eq!(app.queue, queue, "original order restored");
+        assert_eq!(app.queue_pos, 2, "and the current position with it");
+
+        // Toggling via the public switch flips the flag both ways.
+        app.toggle_shuffle();
+        assert!(app.shuffle);
+        assert!(app.shuffle_state.is_some());
+        app.toggle_shuffle();
+        assert!(!app.shuffle);
+        assert_eq!(app.queue, queue);
+        assert_eq!(app.queue_pos, 2);
+    }
+
+    #[test]
+    fn paused_seek_and_speed_change_preserve_pause() {
+        let sample = sample_clip();
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![sample], 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+        let native_frame = app.info.as_ref().expect("info").frame_duration();
+
+        // Pause, then seek: the seek must NOT resume playback.
+        app.toggle_play();
+        assert!(!app.playing && app.clock.is_none(), "paused");
+        app.seek_to(1.0).expect("paused seek works");
+        assert!(!app.playing, "still paused after seek");
+        assert!(app.clock.is_none(), "clock still disarmed after paused seek");
+        let pos = app.elapsed_secs();
+        assert!(pos >= 1.0 && pos < 1.3, "paused at the seek target, got {pos}");
+        assert!(
+            app.audio.as_ref().map(|a| !a.is_playing()).unwrap_or(true),
+            "audio sink stays paused"
+        );
+
+        // Speed change while paused: rate applies, pause and position hold.
+        let before = app.elapsed_secs();
+        app.set_speed(2.0).expect("speed change works");
+        assert_eq!(app.speed, 2.0);
+        assert!(!app.playing && app.clock.is_none(), "still paused after speed change");
+        assert_eq!(
+            app.audio.as_ref().map(|a| a.speed()),
+            Some(2.0),
+            "audio rate switched"
+        );
+        assert_eq!(
+            app.frame_dur,
+            native_frame.div_f64(2.0),
+            "frame pacing scaled by the rate"
+        );
+        let after = app.elapsed_secs();
+        assert!(
+            (after - before).abs() < 0.35,
+            "position continuous across speed change ({before} -> {after})"
+        );
+
+        // Back to 1x, then play from the paused seek should advance again.
+        app.set_speed(1.0).expect("back to normal speed");
+        assert_eq!(app.frame_dur, native_frame);
+        app.stop_playback();
+    }
+
+    #[test]
+    fn repeat_one_restarts_the_current_item_at_the_end() {
+        let sample = sample_clip();
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![sample.clone()], 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+
+        app.repeat_mode = RepeatMode::One;
+        app.finish_playback(&ctx);
+        assert!(!app.ended, "repeat-one clears the ended state");
+        assert!(app.playing, "repeat-one plays again");
+        assert_eq!(
+            app.info.as_ref().map(|i| i.path.clone()),
+            Some(sample),
+            "same item restarted"
+        );
+        assert!(
+            app.status.contains("Repeat one"),
+            "status reports the repeat: {}",
+            app.status
+        );
+        assert!(
+            app.elapsed_secs() < 1.0,
+            "restarted near the beginning, got {}",
+            app.elapsed_secs()
+        );
+        app.stop_playback();
+    }
+
+    #[test]
+    fn dropped_subtitle_file_loads_onto_the_playing_video() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sample = sample_clip();
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![sample.clone()], 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+
+        let sub = dir.path().join("extra.ass");
+        std::fs::write(
+            &sub,
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.10,0:00:01.00,Default,,0,0,0,,Dropped cue\n",
+        )
+        .expect("write ass");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1100.0, 720.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(sub),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_dropped_files(ctx));
+        assert_eq!(
+            app.info.as_ref().map(|i| i.path.clone()),
+            Some(sample),
+            "the playing film is unchanged"
+        );
+        assert_ne!(app.sub_selected, 0, "dropped subtitle is selected");
+        assert_eq!(app.sub_cues.len(), 1);
+        assert_eq!(app.sub_cues[0].text, "Dropped cue");
+        app.stop_playback();
     }
 }

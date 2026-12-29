@@ -38,6 +38,11 @@ const FANART_SIZE: &str = "w1280";
 const MAX_CAST: usize = 12;
 /// `User-Agent` sent with TMDB requests.
 const USER_AGENT: &str = concat!("Oxide/", env!("CARGO_PKG_VERSION"));
+/// Largest HTTP response body accepted (JSON metadata is kilobytes; the
+/// biggest legitimate payload is a `w1280` fanart JPEG). The cap keeps a
+/// compromised or misbehaving endpoint (the bases are env-overridable)
+/// from exhausting memory with an unbounded body.
+const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Errors from scraping (network, TMDB, or sidecar IO).
 #[derive(thiserror::Error, Debug)]
@@ -237,8 +242,14 @@ impl TmdbClient {
                 Ok(resp) => {
                     let mut buf = Vec::new();
                     resp.into_reader()
+                        .take(MAX_RESPONSE_BYTES + 1)
                         .read_to_end(&mut buf)
                         .map_err(|e| ScrapeError::Http(format!("reading response: {e}")))?;
+                    if buf.len() as u64 > MAX_RESPONSE_BYTES {
+                        return Err(ScrapeError::Http(format!(
+                            "response too large (>{MAX_RESPONSE_BYTES} bytes)"
+                        )));
+                    }
                     return Ok(buf);
                 }
                 Err(ureq::Error::Status(429, resp)) if !retried => {
@@ -433,6 +444,49 @@ pub fn query_for_entry(entry: &MediaEntry) -> ScrapeQuery {
     query
 }
 
+static SIDECAR_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `bytes` to `path` only if `path` does not already exist, atomically:
+/// the data lands in a temp file in the same directory first and is renamed
+/// into place, so an interrupted scrape (crash, power loss, killed process)
+/// can never leave a half-written `.nfo`/poster behind — which mattered
+/// because an existing-but-corrupt sidecar also suppresses re-downloads.
+/// Returns whether the file was written.
+fn write_sidecar_if_absent(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    let seq = SIDECAR_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sidecar".to_string());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let result = (|| -> std::io::Result<bool> {
+        fs::write(&tmp, bytes)?;
+        // The file may have appeared while we wrote the temp copy; never
+        // overwrite it.
+        if path.exists() {
+            return Ok(false);
+        }
+        match fs::rename(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                // Windows rename can refuse when the destination appeared
+                // (or is briefly locked): report the failure (the temp
+                // cleanup below removes the partial copy) rather than
+                // clobbering anything.
+                Err(e)
+            }
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
 /// Scrape one entry: resolve metadata on TMDB, then create any missing
 /// sidecars. Existing NFOs and artwork are never overwritten. Sidecar write
 /// or image-download problems are reported in `warnings`; only a failure to
@@ -463,8 +517,9 @@ pub fn scrape_entry(
 
     if opts.write_nfo && find_nfo(&entry.path).is_none() {
         let path = entry.path.with_extension("nfo");
-        match fs::write(&path, render_nfo(&outcome.movie)) {
-            Ok(()) => outcome.nfo_saved = Some(path),
+        match write_sidecar_if_absent(&path, render_nfo(&outcome.movie).as_bytes()) {
+            Ok(true) => outcome.nfo_saved = Some(path),
+            Ok(false) => {}
             Err(e) => outcome
                 .warnings
                 .push(format!("NFO not written: {e}")),
@@ -476,8 +531,9 @@ pub fn scrape_entry(
             match client.download_image(POSTER_SIZE, &remote) {
                 Ok(bytes) if !bytes.is_empty() => {
                     let path = dir.join(format!("{stem}-poster.jpg"));
-                    match fs::write(&path, bytes) {
-                        Ok(()) => outcome.poster_saved = Some(path),
+                    match write_sidecar_if_absent(&path, &bytes) {
+                        Ok(true) => outcome.poster_saved = Some(path),
+                        Ok(false) => {}
                         Err(e) => outcome
                             .warnings
                             .push(format!("poster not saved: {e}")),
@@ -496,8 +552,9 @@ pub fn scrape_entry(
             match client.download_image(FANART_SIZE, &remote) {
                 Ok(bytes) if !bytes.is_empty() => {
                     let path = dir.join(format!("{stem}-fanart.jpg"));
-                    match fs::write(&path, bytes) {
-                        Ok(()) => outcome.fanart_saved = Some(path),
+                    match write_sidecar_if_absent(&path, &bytes) {
+                        Ok(true) => outcome.fanart_saved = Some(path),
+                        Ok(false) => {}
                         Err(e) => outcome
                             .warnings
                             .push(format!("fanart not saved: {e}")),
@@ -1364,6 +1421,24 @@ mod tests {
         assert_eq!(movie.runtime_secs, None);
         assert!(movie.genres.is_empty());
         assert!(movie.actors.is_empty());
+    }
+
+    #[test]
+    fn sidecar_writes_are_atomic_and_never_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("film-poster.jpg");
+        assert!(write_sidecar_if_absent(&path, b"poster-bytes").expect("first write"));
+        assert_eq!(fs::read(&path).expect("read back"), b"poster-bytes");
+        // Second write must refuse and leave the original intact.
+        assert!(!write_sidecar_if_absent(&path, b"other").expect("second write reported"));
+        assert_eq!(fs::read(&path).expect("read back"), b"poster-bytes");
+        // No temp debris left behind.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["film-poster.jpg".to_string()]);
     }
 
     #[test]

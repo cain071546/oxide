@@ -479,6 +479,76 @@ fn two_connections_to_one_library_file_see_each_other() {
 }
 
 #[test]
+fn rescan_picks_up_nfo_only_edits_and_new_extensions_are_recognised() {
+    use oxide_core::library::scan::{AUDIO_EXTS, VIDEO_EXTS, is_audio_ext, is_video_ext};
+    assert!(VIDEO_EXTS.contains(&"m2ts") && VIDEO_EXTS.contains(&"mts"));
+    assert!(AUDIO_EXTS.contains(&"aif") && AUDIO_EXTS.contains(&"ape"));
+    assert!(is_video_ext("f4v") && is_audio_ext("wv"));
+    assert!(!is_video_ext("mp4 ") && !is_audio_ext("txt"));
+
+    let bin = resolve().expect("ffmpeg resolves");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let film_dir = root.join("Film (2024)");
+    fs::create_dir_all(&film_dir).expect("mkdir film");
+    let film = film_dir.join("sample.mp4");
+    fs::copy(fixture("sample.mp4"), &film).expect("copy sample clip");
+    let nfo_path = film_dir.join("sample.nfo");
+    fs::write(&nfo_path, MOVIE_NFO).expect("write nfo");
+
+    let mut lib = Library::open_in_memory().expect("library opens");
+    let report = scan_into(&mut lib, root, &bin);
+    assert_eq!(report.added, 1, "errors: {:?}", report.errors);
+
+    // Edit ONLY the NFO (same length, no media touch): the incremental
+    // skip must still notice via the sidecar fingerprint and re-probe.
+    let edited = MOVIE_NFO.replace("Sample Film (Oxide Test)", "Sample Film (Oxide Tesu)");
+    assert_eq!(edited.len(), MOVIE_NFO.len(), "same-length edit on purpose");
+    fs::write(&nfo_path, edited).expect("rewrite nfo");
+
+    let report = scan_into(&mut lib, root, &bin);
+    assert_eq!(report.updated, 1, "nfo-only edit not rescanned: {report:?}");
+    assert_eq!(report.skipped, 0);
+    let entry = lib.find_by_path(&film).expect("lookup").expect("present");
+    assert_eq!(entry.title, "Sample Film (Oxide Tesu)");
+
+    // Deleting the NFO likewise refreshes the entry (title falls back to
+    // the filename stem now that no sidecar/tags provide one).
+    fs::remove_file(&nfo_path).expect("remove nfo");
+    let report = scan_into(&mut lib, root, &bin);
+    assert_eq!(report.updated, 1, "nfo deletion not rescanned: {report:?}");
+    let entry = lib.find_by_path(&film).expect("lookup").expect("present");
+    assert_eq!(entry.title, "sample");
+}
+
+#[test]
+fn scan_follows_symlinked_media() {
+    let bin = resolve().expect("ffmpeg resolves");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elsewhere = dir.path().join("elsewhere");
+    let library_root = dir.path().join("library");
+    fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    fs::create_dir_all(&library_root).expect("mkdir library root");
+    let real = elsewhere.join("real.mp4");
+    fs::copy(fixture("sample.mp4"), &real).expect("copy clip");
+    let link = library_root.join("linked.mp4");
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&real, &link);
+    #[cfg(not(windows))]
+    let linked = std::os::unix::fs::symlink(&real, &link);
+    if linked.is_err() {
+        // Symlink creation can require privileges on Windows; nothing to
+        // assert about scanning in that environment.
+        return;
+    }
+
+    let mut lib = Library::open_in_memory().expect("library opens");
+    let report = scan_into(&mut lib, &library_root, &bin);
+    assert_eq!(report.added, 1, "symlinked file scanned: {report:?}");
+    assert!(lib.find_by_path(&link).expect("lookup").is_some());
+}
+
+#[test]
 fn library_remembers_and_clears_playback_progress() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut lib = Library::open(&dir.path().join("library.db")).expect("library opens");
@@ -506,4 +576,15 @@ fn library_remembers_and_clears_playback_progress() {
     assert_eq!(lib.progress(&film).expect("progress"), None);
     lib.set_progress(&film, -3.0).expect("ignore negative");
     assert_eq!(lib.progress(&film).expect("progress"), None);
+
+    // Removing an entry also drops its resume position.
+    lib.set_progress(&film, 42.0).expect("save progress");
+    // No media row exists in this test (progress only): removal reports
+    // `false` for the row but must still clear the resume position.
+    assert!(!lib.remove(&film).expect("remove"));
+    assert_eq!(
+        lib.progress(&film).expect("progress"),
+        None,
+        "resume point cleared on removal"
+    );
 }

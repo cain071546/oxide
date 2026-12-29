@@ -6,8 +6,9 @@
 //! 3. the filename (title fallback).
 //!
 //! File facts (duration, resolution, stream presence, size, mtime) always come
-//! from the probe / filesystem. Files whose size and mtime did not change since
-//! the last scan are skipped without spawning `ffprobe`.
+//! from the probe / filesystem. Files whose size and mtime — and whose NFO
+//! sidecar's mtime/size — did not change since the last scan are skipped
+//! without spawning `ffprobe`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,13 +22,14 @@ use crate::decode::probe::probe;
 
 /// Video file extensions the scanner recognises (lowercase, no dot).
 pub const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v", "mpg", "mpeg", "ts", "flv", "ogv", "vob",
-    "3g2", "3gp",
+    "mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v", "mpg", "mpeg", "ts", "mts", "m2ts", "flv",
+    "ogv", "vob", "asf", "f4v", "divx", "3g2", "3gp",
 ];
 
 /// Audio file extensions the scanner recognises (lowercase, no dot).
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff", "alac",
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff", "aif", "alac", "ape", "wv",
+    "dsf",
 ];
 
 /// Whether `ext` (lowercase, no dot) is a recognised video extension.
@@ -106,7 +108,11 @@ pub fn scan_into_with_progress(
     cancel: &AtomicBool,
 ) -> ScanReport {
     let mut report = ScanReport::default();
-    for dirent in walkdir::WalkDir::new(root) {
+    // Follow symlinked files and folders: libraries built from symlinks
+    // (common for "all in one place" collections) used to be skipped
+    // silently because a symlink's own file type is neither file nor dir.
+    // WalkDir reports link loops as errors instead of looping forever.
+    for dirent in walkdir::WalkDir::new(root).follow_links(true) {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
@@ -194,9 +200,27 @@ fn scan_one(lib: &mut Library, path: &Path, ext: &str, bin: &FFmpegBin, report: 
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    // Fingerprint of the NFO sidecar (0/0 when there is none): editing a
+    // sidecar alone must invalidate the cached entry, or rescans would
+    // keep showing the old title/plot/rating forever.
+    let (nfo_mtime, nfo_size_bytes) = find_nfo(path)
+        .and_then(|p| std::fs::metadata(&p).ok())
+        .map(|m| {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            (mtime_ns, m.len() as i64)
+        })
+        .unwrap_or((0, 0));
+
     // Unchanged since the last scan? Skip without spawning ffprobe.
     let existed = match lib.find_by_path(path) {
-        Ok(Some(existing)) if existing.is_same_file(size_bytes, mtime) => {
+        Ok(Some(existing))
+            if existing.is_same_file_and_nfo(size_bytes, mtime, nfo_mtime, nfo_size_bytes) =>
+        {
             report.skipped += 1;
             return;
         }
@@ -290,6 +314,8 @@ fn scan_one(lib: &mut Library, path: &Path, ext: &str, bin: &FFmpegBin, report: 
         added_at: 0,
         tmdb_id: None,
         scraped_at: 0,
+        nfo_mtime,
+        nfo_size_bytes,
     };
 
     match lib.upsert(&mut entry) {

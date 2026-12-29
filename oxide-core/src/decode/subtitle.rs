@@ -1,4 +1,4 @@
-//! External subtitle discovery + cue parsing (SRT / WebVTT).
+//! External subtitle discovery + cue parsing (SRT / WebVTT / ASS / SSA).
 //!
 //! Subtitles live next to the media as sidecar files. Discovery looks in the
 //! media file's own folder and ranks candidates:
@@ -37,7 +37,12 @@ pub struct SubtitleTrack {
 }
 
 /// Subtitle sidecar extensions recognised during discovery (lowercase).
-const SUBTITLE_EXTS: [&str; 2] = ["srt", "vtt"];
+const SUBTITLE_EXTS: [&str; 4] = ["srt", "vtt", "ass", "ssa"];
+
+/// Largest subtitle file [`load_cues`] will read. Subtitles are text and a
+/// few MB is already generous; the cap stops a stray multi-GB file that
+/// happens to end in `.srt` from being slurped whole into memory.
+const MAX_SUBTITLE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Discover subtitle sidecars for `media` in its folder, best match first.
 pub fn find_subtitles(media: &Path) -> Vec<SubtitleTrack> {
@@ -121,13 +126,20 @@ fn english_rank(label: &str) -> u8 {
     }
 }
 
-/// Read and parse a subtitle file (SRT or WebVTT).
+/// Read and parse a subtitle file (SRT, WebVTT, ASS or SSA).
 ///
 /// Encoding: UTF-8 by default, but a UTF-16LE/BE byte-order mark is honoured —
 /// subtitle files saved on Windows are very commonly UTF-16, which lossy
 /// UTF-8 decoding would turn into NUL-interleaved garbage with no parseable
 /// timestamps.
 pub fn load_cues(path: &Path) -> Result<Vec<Cue>, DecodeError> {
+    let len = std::fs::metadata(path)?.len();
+    if len > MAX_SUBTITLE_BYTES {
+        return Err(DecodeError::Unsupported(format!(
+            "subtitle file too large ({} bytes)",
+            len
+        )));
+    }
     let bytes = std::fs::read(path)?;
     Ok(parse_subtitles(&decode_text(&bytes)))
 }
@@ -151,9 +163,132 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Parse SRT or WebVTT text into timed cues (auto-detected by the header).
+/// Parse SRT, WebVTT or ASS/SSA text into timed cues (auto-detected).
 pub fn parse_subtitles(text: &str) -> Vec<Cue> {
+    let text = text.trim_start_matches('\u{feff}');
+    // ASS/SSA files carry an `[Events]` section with `Dialogue:` lines;
+    // that marker is distinctive enough to dispatch on (an SRT/VTT cue body
+    // containing the literal text "[Events]" on its own line is vanishingly
+    // unlikely, and would simply parse to whatever Dialogue lines follow).
+    if text.lines().any(|l| l.trim().eq_ignore_ascii_case("[Events]")) {
+        return parse_ass_cues(text);
+    }
     parse_cues(text)
+}
+
+/// Parse the `[Events]` section of an ASS/SSA file.
+///
+/// `Format:` declares the column order (usually
+/// `Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`)
+/// and `Dialogue:` lines follow it — the Text column is last and may itself
+/// contain commas. Styling is dropped, like SRT tags: `{...}` override
+/// blocks are removed, `\N` becomes a newline and `\h` a hard space.
+fn parse_ass_cues(text: &str) -> Vec<Cue> {
+    // Column indices of Start/End/Text in a Dialogue line.
+    let (mut start_col, mut end_col, mut text_col) = (1usize, 2usize, 9usize);
+    let mut field_count = 10usize;
+    let mut in_events = false;
+    let mut cues = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.eq_ignore_ascii_case("[Events]") {
+            in_events = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_events = false;
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(format) = strip_prefix_ci(line, "Format:") {
+            let cols: Vec<&str> = format.split(',').collect();
+            field_count = cols.len();
+            for (i, col) in cols.iter().enumerate() {
+                let col = col.trim();
+                if col.eq_ignore_ascii_case("Start") {
+                    start_col = i;
+                } else if col.eq_ignore_ascii_case("End") {
+                    end_col = i;
+                } else if col.eq_ignore_ascii_case("Text") {
+                    text_col = i;
+                }
+            }
+            continue;
+        }
+        let Some(dialogue) = strip_prefix_ci(line, "Dialogue:") else {
+            continue;
+        };
+        // Split into at most `field_count` fields so commas inside the
+        // (last) Text column survive intact.
+        let fields: Vec<&str> = dialogue.splitn(field_count.max(1), ',').collect();
+        let (Some(start_s), Some(end_s), Some(text_s)) = (
+            fields.get(start_col),
+            fields.get(end_col),
+            fields.get(text_col),
+        ) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (
+            parse_timestamp(start_s.trim()),
+            parse_timestamp(end_s.trim()),
+        ) else {
+            continue;
+        };
+        let text = clean_ass_text(text_s);
+        if !text.is_empty() && end > start {
+            cues.push(Cue {
+                start,
+                end,
+                text,
+            });
+        }
+    }
+    cues.sort_by_key(|c| c.start);
+    cues
+}
+
+/// Strip an ASCII case-insensitive prefix, returning the remainder.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Clean one ASS dialogue text: drop `{...}` override blocks, turn `\N`
+/// into a line break and `\h` into a space, then strip markup tags like
+/// the SRT/WebVTT path does.
+fn clean_ass_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                // Override block: skip to the closing brace (or end of text).
+                for t in chars.by_ref() {
+                    if t == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.peek() {
+                Some('N') | Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('h') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                _ => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    strip_tags(&out).trim().to_string()
 }
 
 /// Shared cue scanner for SRT and WebVTT: finds `start --> end` timing lines
@@ -182,7 +317,7 @@ fn parse_cues(text: &str) -> Vec<Cue> {
             if let (Some(start), Some(end)) = (start, end) {
                 let joined = strip_tags(&body.join("\n"));
                 let joined = joined.trim().to_string();
-                if !joined.is_empty() {
+                if !joined.is_empty() && end > start {
                     cues.push(Cue {
                         start,
                         end,
@@ -220,9 +355,16 @@ fn parse_timestamp(s: &str) -> Option<Duration> {
         }
         None => (sec_str.parse().ok()?, 0),
     };
-    Some(Duration::from_millis(
-        ((hours * 60 + minutes) * 60 + secs) * 1000 + millis,
-    ))
+    // Checked arithmetic: a malformed timestamp with absurd hour/minute
+    // fields must not overflow (panic in debug, wrap to a wild time in
+    // release) on a hostile or corrupt subtitle file.
+    let total_secs = hours
+        .checked_mul(60)?
+        .checked_add(minutes)?
+        .checked_mul(60)?
+        .checked_add(secs)?;
+    let total_millis = total_secs.checked_mul(1000)?.checked_add(millis)?;
+    Some(Duration::from_millis(total_millis))
 }
 
 /// Remove `<...>` markup tags (SRT/HTML styling, WebVTT timestamp tags) from
@@ -355,6 +497,55 @@ VTT cue<00:01.500> text
     }
 
     #[test]
+    fn parses_ass_dialogues_with_override_tags_and_escapes() {
+        let text = "\
+[Script Info]
+Title: Test
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,48
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0:00:00.00,0:00:09.00,Default,,0,0,0,,A comment, with commas
+Dialogue: 0,0:00:01.20,0:00:03.50,Default,,0,0,0,,Hello {\\i1}world{\\i0}, again\\Nsecond line
+
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,<i>Styled</i> cue\\hhere
+";
+        let cues = parse_subtitles(text);
+        assert_eq!(cues.len(), 2, "Comment line is not a cue: {cues:?}");
+        assert_eq!(cues[0].start, Duration::from_millis(1200));
+        assert_eq!(cues[0].end, Duration::from_millis(3500));
+        // Commas inside Text survive; override blocks are gone; \N is a break.
+        assert_eq!(cues[0].text, "Hello world, again\nsecond line");
+        assert_eq!(cues[1].text, "Styled cue here");
+    }
+
+    #[test]
+    fn parses_ass_with_reordered_format_columns() {
+        let text = "\
+[Events]
+Format: Start, End, Text, Layer
+Dialogue: 0:01.00,0:02.50,Reordered fields,0
+";
+        let cues = parse_subtitles(text);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start, Duration::from_millis(1000));
+        assert_eq!(cues[0].end, Duration::from_millis(2500));
+        assert_eq!(cues[0].text, "Reordered fields");
+    }
+
+    #[test]
+    fn absurd_timestamps_do_not_overflow() {
+        let text = "99999999999999999999:00:00,000 --> 00:00:02,000\nNope\n\n\
+                    00:00:01,000 --> 00:00:02,000\nFine\n";
+        let cues = parse_subtitles(text);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Fine");
+    }
+
+    #[test]
     fn discovery_ranks_exact_then_language_then_folder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -365,6 +556,7 @@ VTT cue<00:01.500> text
             "Film (2024) 1080p.spa.srt",
             "Film (2024) 1080p.eng.HI.srt",
             "Film (2024) 1080p.srt",
+            "Film (2024) 1080p.ass",
             "notes.txt",
         ] {
             std::fs::write(root.join(name), b"x").expect("write file");
@@ -375,6 +567,7 @@ VTT cue<00:01.500> text
         assert_eq!(
             labels,
             vec![
+                "Film (2024) 1080p.ass",
                 "Film (2024) 1080p.srt",
                 "Film (2024) 1080p.eng.HI.srt",
                 "Film (2024) 1080p.spa.srt",

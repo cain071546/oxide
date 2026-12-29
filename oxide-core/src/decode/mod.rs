@@ -31,6 +31,17 @@ pub(crate) fn sidecar_command(program: impl AsRef<std::ffi::OsStr>) -> std::proc
     cmd
 }
 
+/// Normalise a requested playback speed: non-finite or non-positive values
+/// mean normal speed, everything else is clamped to 0.25×–4× (the range
+/// `atempo`/`fps` filter combinations used by the sidecars handle).
+pub(crate) fn sanitize_speed(speed: f64) -> f64 {
+    if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
 /// Errors surfaced by the decode core.
 #[derive(thiserror::Error, Debug)]
 pub enum DecodeError {

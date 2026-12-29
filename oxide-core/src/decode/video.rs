@@ -99,7 +99,10 @@ impl VideoDecoder {
     /// `seek` is an optional start offset in seconds (fast input seek via `-ss`
     /// before `-i`). `hwaccel` optionally requests a hardware decoder
     /// (e.g. `"d3d11va"` on Windows); callers should retry with `None` if the
-    /// session ends without emitting any frames.
+    /// session ends without emitting any frames. `speed` is the playback
+    /// rate (1.0 = normal); the `fps` filter is scaled by it and the stored
+    /// frame rate is the *effective* rate, so [`VideoDecoder::frame_duration`]
+    /// matches what the pipe actually delivers.
     pub fn open(
         path: &std::path::Path,
         bin: &FFmpegBin,
@@ -108,7 +111,17 @@ impl VideoDecoder {
         fps: f64,
         seek: Option<f64>,
         hwaccel: Option<&str>,
+        speed: f64,
     ) -> Result<Self, DecodeError> {
+        // A zero dimension would make frame_bytes 0: read_exact(0) succeeds
+        // immediately forever and the reader thread would spin emitting
+        // empty frames. Reject instead of spawning that loop.
+        if width == 0 || height == 0 {
+            return Err(DecodeError::Unsupported(format!(
+                "invalid video dimensions {width}x{height}"
+            )));
+        }
+        let speed = super::sanitize_speed(speed);
         let (out_w, out_h) = scaled_dims(width, height);
         let frame_bytes = (out_w as usize)
             .checked_mul(out_h as usize)
@@ -134,7 +147,9 @@ impl VideoDecoder {
         // No-op for CFR sources beyond ±1 frame of rounding.
         let mut filters: Vec<String> = Vec::new();
         if fps > 0.0 && fps.is_finite() {
-            filters.push(format!("fps={fps:.5}"));
+            // Scale by playback speed: at 2× the pipe must deliver frames
+            // at twice the rate for the UI's (scaled) pacing to stay live.
+            filters.push(format!("fps={:.5}", fps * speed));
         }
         if needs_scale {
             filters.push(format!("scale={out_w}:{out_h}"));
@@ -190,7 +205,12 @@ impl VideoDecoder {
             child,
             width: out_w,
             height: out_h,
-            fps,
+            // Effective rate the pipe delivers (see the `fps` filter above).
+            fps: if fps > 0.0 && fps.is_finite() {
+                fps * speed
+            } else {
+                fps
+            },
             finished: false,
             emitted,
             hwaccel: hwaccel.is_some(),
@@ -270,7 +290,12 @@ impl Drop for VideoDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DECODE_DIM, FRAME_BUFFER_MAX, FRAME_BUFFER_MIN, frame_buffer_frames, scaled_dims};
+    use super::super::ffmpeg::FFmpegBin;
+    use super::{
+        FRAME_BUFFER_MAX, FRAME_BUFFER_MIN, MAX_DECODE_DIM, VideoDecoder, frame_buffer_frames,
+        scaled_dims,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn at_or_under_cap_is_unchanged() {
@@ -290,6 +315,20 @@ mod tests {
         let (w, h) = scaled_dims(1921, 10);
         assert_eq!(w, MAX_DECODE_DIM);
         assert!(h >= 2);
+    }
+
+    #[test]
+    fn zero_dimensions_are_rejected_without_spawning() {
+        let bin = FFmpegBin {
+            ffmpeg: PathBuf::from("definitely-missing-ffmpeg.exe"),
+            ffprobe: None,
+        };
+        for (w, h) in [(0, 360), (640, 0), (0, 0)] {
+            let err = VideoDecoder::open(Path::new("x.mp4"), &bin, w, h, 30.0, None, None, 1.0)
+                .err()
+                .expect("zero dimensions rejected");
+            assert!(err.to_string().contains("dimensions"), "{err}");
+        }
     }
 
     #[test]

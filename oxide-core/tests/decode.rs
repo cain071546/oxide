@@ -65,6 +65,7 @@ fn decode_emits_all_frames_at_correct_size() {
         info.fps,
         None,
         None,
+        1.0,
     )
     .expect("decoder opens");
 
@@ -105,7 +106,8 @@ fn seek_to_midpoint_produces_frames() {
     assert_eq!(info.width, 640);
 
     // Seek to 2s (well within the 5s clip).
-    let mut dec = VideoDecoder::open(&path, &bin, info.width, info.height, info.fps, Some(2.0), None)
+    let mut dec =
+        VideoDecoder::open(&path, &bin, info.width, info.height, info.fps, Some(2.0), None, 1.0)
         .expect("decoder opens with seek");
 
     let frame_bytes = (info.width as usize) * (info.height as usize) * 3;

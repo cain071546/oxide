@@ -4,10 +4,18 @@
 //! file: container duration, per-stream codec details, resolution, frame rate
 //! and audio layout. We lean on that instead of hand-rolling a demuxer.
 
+use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::ffmpeg::FFmpegBin;
+
+/// How long a single `ffprobe` run may take before it is killed. Probing a
+/// local file is normally milliseconds; without a bound, one corrupt file,
+/// a hung network share or a wedged sidecar would stall a whole library
+/// scan forever on that file.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Common embedded tags read from the container's format metadata
 /// (`ffprobe … -show_entries format_tags`).
@@ -162,8 +170,8 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
         };
     };
 
-    let output = super::sidecar_command(probe_path)
-        .arg("-v").arg("error")
+    let mut cmd = super::sidecar_command(probe_path);
+    cmd.arg("-v").arg("error")
         .arg("-show_entries").arg("stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_rate,channels,duration")
         .arg("-show_entries").arg("stream_tags=title,language")
         .arg("-show_entries").arg("stream_disposition")
@@ -171,11 +179,15 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
         .arg("-show_entries").arg("format_tags")
         .arg("-of").arg("json")
         .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output();
+        .stdout(Stdio::piped())
+        // ffprobe's diagnostics are not used (a failed probe already reads
+        // as "no streams" from the empty JSON); null keeps the child from
+        // ever blocking on a full stderr pipe while we poll try_wait.
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    let output = run_with_timeout(&mut cmd, PROBE_TIMEOUT);
 
-    let Ok(output) = output else {
+    let Some(stdout) = output else {
         return MediaInfo {
             path: path.to_path_buf(),
             size_bytes,
@@ -184,7 +196,7 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
         };
     };
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return MediaInfo {
             path: path.to_path_buf(),
@@ -330,6 +342,41 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
     }
 
     info
+}
+
+/// Run `cmd` (already configured with piped stdout) and return its stdout,
+/// killing it if it does not finish within `timeout`. Stdout is drained on
+/// a helper thread so a chatty probe cannot deadlock on a full pipe while
+/// we poll `try_wait`. `None` on spawn failure, timeout or read error.
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break false,
+        }
+    };
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Closing/killing the child ends its stdout, so the reader finishes.
+        let _ = reader.join();
+        return None;
+    }
+    match reader.join() {
+        Ok(buf) => Some(buf),
+        Err(_) => None,
+    }
 }
 
 /// Parse a decimal seconds string (`"5.000000"`) into a [`Duration`].

@@ -86,6 +86,16 @@ pub struct MediaEntry {
     pub tmdb_id: Option<u64>,
     /// When the entry was last scraped from TMDB (Unix seconds; 0 = never).
     pub scraped_at: i64,
+    /// Modification time of the NFO sidecar at scan time, in Unix
+    /// *nanoseconds* (0 = no NFO sidecar existed). Together with
+    /// `nfo_size_bytes` this lets a rescan notice NFO-only edits — a
+    /// sidecar rewritten while the media file itself is untouched —
+    /// without re-probing every file that has a sidecar. (Nanoseconds,
+    /// unlike the media `mtime` in seconds, so a same-second edit with
+    /// the same length is still detected.)
+    pub nfo_mtime: i64,
+    /// Size in bytes of the NFO sidecar at scan time (0 = none).
+    pub nfo_size_bytes: i64,
 }
 
 impl MediaEntry {
@@ -98,6 +108,22 @@ impl MediaEntry {
     /// Whether this entry changed on disk compared to `self`'s stored facts.
     pub fn is_same_file(&self, size_bytes: u64, mtime: i64) -> bool {
         self.size_bytes == size_bytes && self.mtime == mtime
+    }
+
+    /// Like [`MediaEntry::is_same_file`], but also requires the NFO sidecar
+    /// fingerprint (mtime in nanoseconds + size) to be unchanged, so an
+    /// edited, added or deleted `.nfo` next to an untouched media file is
+    /// not skipped by the incremental scan.
+    pub fn is_same_file_and_nfo(
+        &self,
+        size_bytes: u64,
+        mtime: i64,
+        nfo_mtime: i64,
+        nfo_size_bytes: i64,
+    ) -> bool {
+        self.is_same_file(size_bytes, mtime)
+            && self.nfo_mtime == nfo_mtime
+            && self.nfo_size_bytes == nfo_size_bytes
     }
 
     /// Lowercase haystack used for in-memory search filtering.

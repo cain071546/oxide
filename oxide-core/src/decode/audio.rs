@@ -130,6 +130,10 @@ pub struct AudioPlayer {
     /// Absolute container stream index of the selected audio track
     /// (`None` = ffmpeg's default audio stream).
     track_index: Option<usize>,
+    /// Playback rate (1.0 = normal). The sidecar applies it with `atempo`
+    /// (pitch-preserving), and [`AudioPlayer::position`] scales the
+    /// delivered-sample count by it.
+    speed: f64,
 }
 
 impl AudioPlayer {
@@ -144,6 +148,35 @@ impl AudioPlayer {
         duration: Option<Duration>,
         seek: Option<f64>,
         track_index: Option<usize>,
+        speed: f64,
+    ) -> Result<Self, DecodeError> {
+        Self::open_inner(path, bin, duration, seek, track_index, speed, true)
+    }
+
+    /// Like [`AudioPlayer::open`], but the sink starts paused. Transactional
+    /// callers that spawn a replacement player before tearing the old one
+    /// down (track/file switches) use this so the new file cannot blip
+    /// audibly over the outgoing stream during the swap window; they call
+    /// [`AudioPlayer::play`] once the swap is committed.
+    pub fn open_paused(
+        path: &Path,
+        bin: &FFmpegBin,
+        duration: Option<Duration>,
+        seek: Option<f64>,
+        track_index: Option<usize>,
+        speed: f64,
+    ) -> Result<Self, DecodeError> {
+        Self::open_inner(path, bin, duration, seek, track_index, speed, false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        bin: &FFmpegBin,
+        duration: Option<Duration>,
+        seek: Option<f64>,
+        track_index: Option<usize>,
+        speed: f64,
+        autoplay: bool,
     ) -> Result<Self, DecodeError> {
         let (stream, handle) = OutputStream::try_default()
             .map_err(|e| DecodeError::Audio(format!("no audio output device: {e}")))?;
@@ -161,15 +194,22 @@ impl AudioPlayer {
             duration,
             playing: false,
             track_index,
+            speed: super::sanitize_speed(speed),
         };
         player.start_source(seek)?;
-        player.play();
+        if autoplay {
+            player.play();
+        } else {
+            // A fresh rodio sink starts unpaused; make the paused start
+            // explicit so nothing is heard before the caller commits.
+            player.sink.pause();
+        }
         Ok(player)
     }
 
     /// Spawn the PCM sidecar and append a fresh [`PcmSource`] to the sink.
     fn start_source(&mut self, seek: Option<f64>) -> Result<(), DecodeError> {
-        let child = spawn_sidecar(&self.path, &self.bin, seek, self.track_index)?;
+        let child = spawn_sidecar(&self.path, &self.bin, seek, self.track_index, self.speed)?;
         self.attach_source(child)
     }
 
@@ -236,7 +276,7 @@ impl AudioPlayer {
     /// seek target with no source attached.
     pub fn seek_to(&mut self, t: f64) -> Result<(), DecodeError> {
         let t = t.max(0.0);
-        let child = spawn_sidecar(&self.path, &self.bin, Some(t), self.track_index)?;
+        let child = spawn_sidecar(&self.path, &self.bin, Some(t), self.track_index, self.speed)?;
         self.stop_source();
         self.anchor = t;
         match self.attach_source(child) {
@@ -276,16 +316,65 @@ impl AudioPlayer {
         self.track_index
     }
 
-    /// Set output volume (`0.0` = silent, `1.0` = unity). Clamped at zero.
-    pub fn set_volume(&mut self, volume: f32) {
-        self.sink.set_volume(volume.max(0.0));
+    /// Current playback rate (1.0 = normal).
+    pub fn speed(&self) -> f64 {
+        self.speed
     }
 
-    /// Playback position in seconds.
+    /// Seek to `t` seconds *and* switch to playback rate `speed` in one
+    /// respawn, keeping the play/pause state. On failure the previous
+    /// rate (and the playing source) stay in effect. Unlike calling
+    /// [`AudioPlayer::seek_to`] and [`AudioPlayer::set_speed`] separately,
+    /// both streams restart at exactly `t`, so no A/V offset creeps in
+    /// from the time the first respawn took.
+    pub fn seek_to_at_speed(&mut self, t: f64, speed: f64) -> Result<(), DecodeError> {
+        let speed = super::sanitize_speed(speed);
+        let previous = self.speed;
+        self.speed = speed;
+        if let Err(e) = self.seek_to(t) {
+            self.speed = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Change the playback rate, restarting the sidecar at the current
+    /// position with `atempo` (pitch is preserved) and keeping the
+    /// play/pause state. On failure the previous rate stays in effect.
+    pub fn set_speed(&mut self, speed: f64) -> Result<(), DecodeError> {
+        let speed = super::sanitize_speed(speed);
+        if (self.speed - speed).abs() < f64::EPSILON {
+            return Ok(());
+        }
+        let pos = self.position();
+        let previous = self.speed;
+        self.speed = speed;
+        if let Err(e) = self.seek_to(pos) {
+            self.speed = previous;
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Set output volume (`0.0` = silent, `1.0` = unity), clamped to that
+    /// range so a caller bug cannot push the sink into distortion.
+    pub fn set_volume(&mut self, volume: f32) {
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.sink.set_volume(volume);
+    }
+
+    /// Playback position in seconds. At a playback rate other than 1.0 the
+    /// sidecar delivers proportionally fewer/more samples per media second
+    /// (`atempo`), so the delivered-sample count is scaled back by the rate.
     pub fn position(&self) -> f64 {
         let frames = self.played.load(Ordering::Relaxed) as f64
             / (SAMPLE_RATE as f64 * CHANNELS as f64);
-        let pos = self.anchor + frames;
+        let pos = self.anchor + frames * self.speed;
         match self.duration {
             Some(d) => pos.min(d.as_secs_f64()),
             None => pos,
@@ -327,6 +416,7 @@ fn spawn_sidecar(
     bin: &FFmpegBin,
     seek: Option<f64>,
     track_index: Option<usize>,
+    speed: f64,
 ) -> Result<Child, DecodeError> {
     let mut cmd = super::sidecar_command(&bin.ffmpeg);
     cmd.arg("-hide_banner").arg("-loglevel").arg("error");
@@ -337,6 +427,10 @@ fn spawn_sidecar(
     if let Some(index) = track_index {
         cmd.arg("-map").arg(format!("0:{index}"));
     }
+    let speed = super::sanitize_speed(speed);
+    if (speed - 1.0).abs() > f64::EPSILON {
+        cmd.arg("-af").arg(atempo_chain(speed));
+    }
     cmd.arg("-ar").arg(SAMPLE_RATE.to_string())
         .arg("-ac").arg(CHANNELS.to_string())
         .arg("-f").arg("f32le")
@@ -346,6 +440,24 @@ fn spawn_sidecar(
         .stdin(Stdio::null());
     cmd.spawn()
         .map_err(|e| DecodeError::Audio(format!("spawn ffmpeg: {e}")))
+}
+
+/// Build an `atempo` filter chain for `speed`. A single `atempo` accepts
+/// 0.5–2.0, so rates outside that are decomposed into factors inside it
+/// (4.0 = 2.0×2.0, 0.25 = 0.5×0.5). `speed` is sanitised by the caller.
+fn atempo_chain(speed: f64) -> String {
+    let mut stages = Vec::new();
+    let mut remaining = speed;
+    while remaining > 2.0 {
+        stages.push("atempo=2.0".to_string());
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        stages.push("atempo=0.5".to_string());
+        remaining /= 0.5;
+    }
+    stages.push(format!("atempo={remaining:.5}"));
+    stages.join(",")
 }
 
 /// Background thread: read `f32le` bytes from `stdout`, batch them, and send
@@ -406,10 +518,21 @@ mod tests {
     }
 
     #[test]
+    fn atempo_chains_stay_inside_single_filter_limits() {
+        assert_eq!(atempo_chain(1.5), "atempo=1.50000");
+        assert_eq!(atempo_chain(0.75), "atempo=0.75000");
+        assert_eq!(atempo_chain(2.0), "atempo=2.00000");
+        assert_eq!(atempo_chain(4.0), "atempo=2.0,atempo=2.00000");
+        assert_eq!(atempo_chain(3.0), "atempo=2.0,atempo=1.50000");
+        assert_eq!(atempo_chain(0.25), "atempo=0.5,atempo=0.50000");
+        assert_eq!(atempo_chain(0.3), "atempo=0.5,atempo=0.60000");
+    }
+
+    #[test]
     fn failed_seek_and_track_switch_keep_the_playing_source() {
         let bin = super::super::ffmpeg::resolve().expect("ffmpeg resolves");
         let mut player =
-            AudioPlayer::open(&tune_fixture(), &bin, None, None, None).expect("audio opens");
+            AudioPlayer::open(&tune_fixture(), &bin, None, None, None, 1.0).expect("audio opens");
         assert!(wait_until(Duration::from_secs(3), || player.position() > 0.2));
 
         // Break respawning: every sidecar spawn now fails at exec time.

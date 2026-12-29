@@ -38,7 +38,7 @@ fn audio_plays_advances_pauses_and_seeks() {
     assert!(info.has_audio, "sample clip has an audio stream");
 
     let mut player =
-        AudioPlayer::open(&path, &bin, info.duration, None, None).expect("audio opens");
+        AudioPlayer::open(&path, &bin, info.duration, None, None, 1.0).expect("audio opens");
     assert!(player.is_playing(), "starts playing");
 
     // Starts near zero and advances with the audio clock.
@@ -111,7 +111,7 @@ fn audio_reaches_the_end_of_the_clip() {
 
     // Start near the end so the test doesn't wait the whole clip length.
     let mut player =
-        AudioPlayer::open(&path, &bin, info.duration, Some(4.0), None).expect("audio opens at 4s");
+        AudioPlayer::open(&path, &bin, info.duration, Some(4.0), None, 1.0).expect("audio opens at 4s");
     assert!(player.position() >= 4.0);
 
     // Let real-time playback run past the end; position is clamped to duration.
@@ -151,6 +151,7 @@ fn audio_track_selection_maps_stream_and_keeps_position() {
         info.duration,
         None,
         Some(track.index),
+        1.0,
     )
     .expect("audio opens on selected track");
     assert_eq!(player.track_index(), Some(track.index));
@@ -177,5 +178,53 @@ fn audio_track_selection_maps_stream_and_keeps_position() {
 
     player.set_track(Some(track.index)).expect("switch back works");
     assert_eq!(player.track_index(), Some(track.index));
+    player.stop();
+}
+
+#[test]
+fn audio_at_double_speed_reports_media_position_and_paused_open_stays_silent() {
+    let path = sample_clip();
+    let bin = resolve().expect("ffmpeg resolves");
+    let info = probe(&path, &bin);
+
+    // open_paused must not advance (transactional swaps rely on it).
+    let mut paused =
+        AudioPlayer::open_paused(&path, &bin, info.duration, Some(1.0), None, 2.0)
+            .expect("paused player opens");
+    assert!(!paused.is_playing());
+    assert_eq!(paused.speed(), 2.0);
+    std::thread::sleep(Duration::from_millis(250));
+    let held = paused.position();
+    assert!(held >= 1.0 && held < 1.3, "paused-open position held, got {held}");
+    paused.stop();
+
+    // At 2×, media position must run ahead of wall-clock time: reaching
+    // 1.0s of media should take roughly 0.5s of playback, comfortably
+    // inside a 1s budget that 1× playback could not meet.
+    let mut player =
+        AudioPlayer::open(&path, &bin, info.duration, None, None, 2.0).expect("2x player opens");
+    assert_eq!(player.speed(), 2.0);
+    let started = Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(3), || player.position() >= 1.0),
+        "2x position advances, got {}",
+        player.position()
+    );
+    let wall = started.elapsed();
+    assert!(
+        wall < Duration::from_millis(950),
+        "2x reaches 1s of media in <0.95s wall (took {wall:?}, at {pos})",
+        pos = player.position()
+    );
+
+    // Switching back to 1× keeps the position continuous.
+    let before = player.position();
+    player.set_speed(1.0).expect("speed switch works");
+    assert_eq!(player.speed(), 1.0);
+    let after = player.position();
+    assert!(
+        (after - before).abs() < 0.35,
+        "position continuous across speed switch ({before} -> {after})"
+    );
     player.stop();
 }

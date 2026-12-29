@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS media (
     mtime        INTEGER NOT NULL DEFAULT 0,
     added_at     INTEGER NOT NULL DEFAULT 0,
     tmdb_id      INTEGER,
-    scraped_at   INTEGER NOT NULL DEFAULT 0
+    scraped_at   INTEGER NOT NULL DEFAULT 0,
+    nfo_mtime        INTEGER NOT NULL DEFAULT 0,
+    nfo_size_bytes   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_media_title ON media(title COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS folders (
@@ -102,8 +104,9 @@ impl Library {
         self.conn.execute(
             "INSERT INTO media (path, kind, title, year, plot, genres, rating, runtime_secs,
                                 duration_secs, width, height, has_video, has_audio,
-                                size_bytes, mtime, added_at, tmdb_id, scraped_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                                size_bytes, mtime, added_at, tmdb_id, scraped_at,
+                                nfo_mtime, nfo_size_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(path) DO UPDATE SET
                 kind = excluded.kind,
                 title = excluded.title,
@@ -121,7 +124,9 @@ impl Library {
                 mtime = excluded.mtime,
                 tmdb_id = COALESCE(excluded.tmdb_id, media.tmdb_id),
                 scraped_at = CASE WHEN excluded.scraped_at > 0
-                                  THEN excluded.scraped_at ELSE media.scraped_at END",
+                                  THEN excluded.scraped_at ELSE media.scraped_at END,
+                nfo_mtime = excluded.nfo_mtime,
+                nfo_size_bytes = excluded.nfo_size_bytes",
             params![
                 path,
                 entry.kind.as_db(),
@@ -141,21 +146,41 @@ impl Library {
                 unix_now(),
                 entry.tmdb_id.map(|id| id as i64),
                 entry.scraped_at,
+                entry.nfo_mtime,
+                entry.nfo_size_bytes,
             ],
         )?;
 
         // Read back the stored values (id, added_at, and the effective scrape
         // markers, which may come from the previous row on conflict).
-        let (id, added_at, tmdb_id, scraped_at): (i64, i64, Option<i64>, i64) =
-            self.conn.query_row(
-                "SELECT id, added_at, tmdb_id, scraped_at FROM media WHERE path = ?1",
-                params![path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+        let (id, added_at, tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes): (
+            i64,
+            i64,
+            Option<i64>,
+            i64,
+            i64,
+            i64,
+        ) = self.conn.query_row(
+            "SELECT id, added_at, tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
+             FROM media WHERE path = ?1",
+            params![path],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
         entry.id = id;
         entry.added_at = added_at;
         entry.tmdb_id = tmdb_id.filter(|v| *v > 0).map(|v| v as u64);
         entry.scraped_at = scraped_at;
+        entry.nfo_mtime = nfo_mtime;
+        entry.nfo_size_bytes = nfo_size_bytes;
         Ok(())
     }
 
@@ -164,7 +189,7 @@ impl Library {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, kind, title, year, plot, genres, rating, runtime_secs,
                     duration_secs, width, height, has_video, has_audio, size_bytes, mtime, added_at,
-                    tmdb_id, scraped_at
+                    tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
              FROM media
              ORDER BY title COLLATE NOCASE, year, path",
         )?;
@@ -181,7 +206,7 @@ impl Library {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, kind, title, year, plot, genres, rating, runtime_secs,
                     duration_secs, width, height, has_video, has_audio, size_bytes, mtime, added_at,
-                    tmdb_id, scraped_at
+                    tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
              FROM media WHERE path = ?1",
         )?;
         let entry = stmt
@@ -190,11 +215,17 @@ impl Library {
         Ok(entry)
     }
 
-    /// Delete the entry for `path`. Returns whether a row was removed.
+    /// Delete the entry for `path` (and its saved resume position, so a
+    /// removed file does not resurrect its progress if it is scanned again
+    /// later). Returns whether a row was removed.
     pub fn remove(&mut self, path: &Path) -> Result<bool, LibError> {
         let n = self.conn.execute(
             "DELETE FROM media WHERE path = ?1",
             params![path.to_string_lossy()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![progress_key(path)],
         )?;
         Ok(n > 0)
     }
@@ -211,7 +242,13 @@ impl Library {
             if !Path::new(&path).is_file() {
                 removed += self.conn.execute(
                     "DELETE FROM media WHERE path = ?1",
-                    params![path],
+                    params![&path],
+                )?;
+                // Drop the orphaned resume position too, or the settings
+                // table grows forever with progress for files long gone.
+                self.conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![format!("progress:{path}")],
                 )?;
             }
         }
@@ -254,7 +291,11 @@ impl Library {
             if Path::new(&p).starts_with(path) {
                 removed += self.conn.execute(
                     "DELETE FROM media WHERE path = ?1",
-                    params![p],
+                    params![&p],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![format!("progress:{p}")],
                 )?;
             }
         }
@@ -350,6 +391,17 @@ fn migrate(conn: &Connection) -> Result<(), LibError> {
             "ALTER TABLE media ADD COLUMN scraped_at INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    // NFO sidecar fingerprints (mtime in ns + size): rows migrated from an
+    // older database read as 0 ("unknown"), so the next rescan re-probes
+    // files that have a sidecar once and then records the real values.
+    if !columns.iter().any(|c| c == "nfo_mtime") {
+        conn.execute_batch("ALTER TABLE media ADD COLUMN nfo_mtime INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !columns.iter().any(|c| c == "nfo_size_bytes") {
+        conn.execute_batch(
+            "ALTER TABLE media ADD COLUMN nfo_size_bytes INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 
@@ -391,5 +443,7 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<MediaEntry> {
         added_at: row.get(16)?,
         tmdb_id: row.get::<_, Option<i64>>(17)?.filter(|v| *v > 0).map(|v| v as u64),
         scraped_at: row.get(18)?,
+        nfo_mtime: row.get(19)?,
+        nfo_size_bytes: row.get(20)?,
     })
 }
