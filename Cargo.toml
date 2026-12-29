@@ -1,0 +1,24 @@
+[workspace]
+members = ["oxide-core", "oxide-ui"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+# Optimized release builds: thin LTO + a single codegen unit trim binary size
+# and tighten the decode/render hot paths; stripping symbols shrinks the
+# distributed executable further.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

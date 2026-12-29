@@ -1,0 +1,20 @@
+[package]
+name = "oxide-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Egui/eframe shell + player for the Oxide media center."
+
+[dependencies]
+oxide-core = { path = "../oxide-core" }
+eframe = "0.29"
+egui = "0.29"
+rfd = "0.15"
+# Local poster decoding (JPEG/PNG/WebP cover art next to each film).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"

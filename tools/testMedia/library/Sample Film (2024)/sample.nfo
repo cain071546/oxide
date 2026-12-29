@@ -1,0 +1,11 @@
+﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<movie>
+  <title>Sample Film (Oxide Test)</title>
+  <year>2024</year>
+  <plot>A test pattern that dreams of being a film.</plot>
+  <genre>Animation / Short</genre>
+  <genre>Demo</genre>
+  <rating>7.5</rating>
+  <runtime>5</runtime>
+  <director>Test Pattern</director>
+</movie>

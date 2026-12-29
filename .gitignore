@@ -1,0 +1,5 @@
+/target
+**/*.rs.bk
+# Vendored FFmpeg build (~240 MB of binaries; resolved from PATH/env or
+# re-downloaded) — not source, keep out of the repo.
+/tools/ffmpeg/
