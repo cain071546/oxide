@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS media (
     path         TEXT NOT NULL UNIQUE,
     kind         TEXT NOT NULL DEFAULT 'movie',
     title        TEXT NOT NULL DEFAULT '',
+    season       INTEGER,
+    episode      INTEGER,
     year         INTEGER,
     plot         TEXT,
     genres       TEXT NOT NULL DEFAULT '',
@@ -102,14 +104,16 @@ impl Library {
         // from scratch, without tmdb_id/scraped_at) must not forget that the
         // row was scraped before.
         self.conn.execute(
-            "INSERT INTO media (path, kind, title, year, plot, genres, rating, runtime_secs,
-                                duration_secs, width, height, has_video, has_audio,
-                                size_bytes, mtime, added_at, tmdb_id, scraped_at,
-                                nfo_mtime, nfo_size_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            "INSERT INTO media (path, kind, title, season, episode, year, plot, genres, rating, runtime_secs,
+                                 duration_secs, width, height, has_video, has_audio,
+                                 size_bytes, mtime, added_at, tmdb_id, scraped_at,
+                                 nfo_mtime, nfo_size_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(path) DO UPDATE SET
                 kind = excluded.kind,
                 title = excluded.title,
+                season = excluded.season,
+                episode = excluded.episode,
                 year = excluded.year,
                 plot = excluded.plot,
                 genres = excluded.genres,
@@ -131,6 +135,8 @@ impl Library {
                 path,
                 entry.kind.as_db(),
                 entry.title,
+                entry.season.map(|s| s as i64),
+                entry.episode.map(|e| e as i64),
                 entry.year,
                 entry.plot,
                 genres,
@@ -188,7 +194,7 @@ impl Library {
     /// All entries, ordered by title (case-insensitive), then year and path.
     pub fn all(&self) -> Result<Vec<MediaEntry>, LibError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path, kind, title, year, plot, genres, rating, runtime_secs,
+            "SELECT id, path, kind, title, season, episode, year, plot, genres, rating, runtime_secs,
                     duration_secs, width, height, has_video, has_audio, size_bytes, mtime, added_at,
                     tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
              FROM media
@@ -213,7 +219,7 @@ impl Library {
     /// Look up one entry by its media path.
     pub fn find_by_path(&self, path: &Path) -> Result<Option<MediaEntry>, LibError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path, kind, title, year, plot, genres, rating, runtime_secs,
+            "SELECT id, path, kind, title, season, episode, year, plot, genres, rating, runtime_secs,
                     duration_secs, width, height, has_video, has_audio, size_bytes, mtime, added_at,
                     tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
              FROM media WHERE path = ?1",
@@ -498,6 +504,12 @@ fn migrate(conn: &Connection) -> Result<(), LibError> {
             "ALTER TABLE media ADD COLUMN scraped_at INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    if !columns.iter().any(|c| c == "season") {
+        conn.execute_batch("ALTER TABLE media ADD COLUMN season INTEGER")?;
+    }
+    if !columns.iter().any(|c| c == "episode") {
+        conn.execute_batch("ALTER TABLE media ADD COLUMN episode INTEGER")?;
+    }
     // NFO sidecar fingerprints (mtime in ns + size): rows migrated from an
     // older database read as 0 ("unknown"), so the next rescan re-probes
     // files that have a sidecar once and then records the real values.
@@ -523,35 +535,37 @@ pub(crate) fn unix_now() -> i64 {
 /// Map one `media` row to a [`MediaEntry`].
 fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<MediaEntry> {
     let kind: String = row.get(2)?;
-    let genres: String = row.get(6)?;
-    let runtime_secs: Option<i64> = row.get(8)?;
+    let genres: String = row.get(8)?;
+    let runtime_secs: Option<i64> = row.get(10)?;
     Ok(MediaEntry {
         id: row.get(0)?,
         path: PathBuf::from(row.get::<_, String>(1)?),
         kind: MediaKind::from_db(&kind).unwrap_or_default(),
         title: row.get(3)?,
-        year: row.get(4)?,
-        plot: row.get(5)?,
+        season: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+        episode: row.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+        year: row.get(6)?,
+        plot: row.get(7)?,
         genres: genres
             .split(" / ")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
-        rating: row.get(7)?,
+        rating: row.get(9)?,
         runtime_secs: runtime_secs.map(|v| v.max(0) as u32),
-        duration_secs: row.get(9)?,
-        width: row.get::<_, i64>(10)?.max(0) as u32,
-        height: row.get::<_, i64>(11)?.max(0) as u32,
-        has_video: row.get::<_, i64>(12)? != 0,
-        has_audio: row.get::<_, i64>(13)? != 0,
-        size_bytes: row.get::<_, i64>(14)?.max(0) as u64,
-        mtime: row.get(15)?,
-        added_at: row.get(16)?,
-        tmdb_id: row.get::<_, Option<i64>>(17)?.filter(|v| *v > 0).map(|v| v as u64),
-        scraped_at: row.get(18)?,
-        nfo_mtime: row.get(19)?,
-        nfo_size_bytes: row.get(20)?,
+        duration_secs: row.get(11)?,
+        width: row.get::<_, i64>(12)?.max(0) as u32,
+        height: row.get::<_, i64>(13)?.max(0) as u32,
+        has_video: row.get::<_, i64>(14)? != 0,
+        has_audio: row.get::<_, i64>(15)? != 0,
+        size_bytes: row.get::<_, i64>(16)?.max(0) as u64,
+        mtime: row.get(17)?,
+        added_at: row.get(18)?,
+        tmdb_id: row.get::<_, Option<i64>>(19)?.filter(|v| *v > 0).map(|v| v as u64),
+        scraped_at: row.get(20)?,
+        nfo_mtime: row.get(21)?,
+        nfo_size_bytes: row.get(22)?,
         // Playback state lives in the settings table; `all`/`find_by_path`
         // fill these in after mapping the row.
         watched: false,

@@ -272,6 +272,17 @@ fn scan_one(lib: &mut Library, path: &Path, ext: &str, bin: &FFmpegBin, report: 
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled".to_string());
 
+    // Auto-detect episodes from filename patterns (S01E02, 1x02, …) when no
+    // NFO sidecar has already assigned a kind. NFO metadata takes priority.
+    let (season_from_name, episode_from_name) = if nfo.is_none() {
+        parse_season_episode(&stem).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    if is_video && kind == MediaKind::Movie && season_from_name > 0 && episode_from_name > 0 {
+        kind = MediaKind::Episode;
+    }
+
     let title = nfo
         .and_then(|n| n.title.clone())
         .or_else(|| tags.title.clone())
@@ -299,6 +310,8 @@ fn scan_one(lib: &mut Library, path: &Path, ext: &str, bin: &FFmpegBin, report: 
         path: path.to_path_buf(),
         kind,
         title,
+        season: nfo.and_then(|n| n.season).or(if season_from_name > 0 { Some(season_from_name) } else { None }),
+        episode: nfo.and_then(|n| n.episode).or(if episode_from_name > 0 { Some(episode_from_name) } else { None }),
         year,
         plot,
         genres,
@@ -352,4 +365,63 @@ fn split_tag_genres(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Parse season and episode numbers from a filename stem.
+///
+/// Recognises common patterns:
+/// - `S01E02`, `s01e02`, `S1E2`, `01x02`
+/// - `1x02`, `1X02`
+/// - `Season 1 Episode 2`, `season 1 episode 2`
+///
+/// Returns `(season, episode)` when a plausible pattern is found.
+fn parse_season_episode(stem: &str) -> Option<(u32, u32)> {
+    let lower = stem.to_lowercase();
+
+    // S01E02 / s01e02 / S1E2 / 01x02 — split on non-alphanumerics, find a token
+    // like "s01e02" or "1x02" where the first char is a digit or 's', last is a digit.
+    for token in lower.split_terminator(|c: char| !c.is_alphanumeric()) {
+        let token = token.trim();
+        if token.len() < 3 || token.len() > 6 {
+            continue;
+        }
+        let sep_pos = token.find('e').or_else(|| token.find('x'))?;
+        let season_str = &token[..sep_pos];
+        let episode_str = &token[sep_pos + 1..];
+        // Season may be "s01" or just "01".
+        let season_str = season_str.strip_prefix('s').unwrap_or(season_str);
+        if season_str.is_empty() || episode_str.is_empty() {
+            continue;
+        }
+        let season = season_str.parse::<u32>().ok()?;
+        let episode = episode_str.parse::<u32>().ok()?;
+        if season > 0 && episode > 0 && season <= 99 && episode <= 99 {
+            return Some((season, episode));
+        }
+    }
+
+    // "season 1 episode 2" / "season 1, episode 2"
+    if let Some(s_pos) = lower.find("season") {
+        let after = &lower[s_pos + 6..];
+        let season_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !season_digits.is_empty() {
+            let season = season_digits.parse::<u32>().ok()?;
+            let rest = after[season_digits.len()..].trim_start();
+            if let Some(e_pos) = rest.find("episode") {
+                let after_e = &rest[e_pos + 7..];
+                let episode_digits: String = after_e
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if !episode_digits.is_empty() {
+                    let episode = episode_digits.parse::<u32>().ok()?;
+                    if season > 0 && episode > 0 && season <= 99 && episode <= 99 {
+                        return Some((season, episode));
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }

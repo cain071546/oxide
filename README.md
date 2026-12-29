@@ -72,14 +72,18 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   Scans and rescans run on a background thread with progress and a Cancel button (the window
   stays responsive), and dropping a folder scans it. The header has search (`/` focuses it), kind
   filter chips (**All**, **Movies**, **Episodes**, **Audio**, **Continue**) and sorting by
-  **Title**, **Year (newest)**, **Rating** or **Runtime (longest)**. Click a card to play;
-  **Stop** returns to the library. Finishing a film marks it **watched** (green check badge;
+  **Title**, **Year (newest)**, **Rating**, **Runtime (longest)** or **Date Added (newest)**.
+  Click a card to play; **Stop** returns to the library. Finishing a film marks it **watched** (green check badge;
   in-progress cards show a progress bar instead), and the unfiltered library shows a
   **Continue Watching** shelf — half-watched items, most recently played first, with time
-  remaining. Right-clicking a card opens a menu: **Play**, **Mark as (not) watched**,
+  remaining. Right-clicking a card opens a menu: **Play**, **Play Next** (insert after the
+  current queue item), **Add to Queue** (append to the end), **Mark as (not) watched**,
   **Scrape from TMDB…** (movies only),
   **Show in Explorer** (Windows; opens the containing folder elsewhere), **Copy path** and
   **Remove from library…**. Removals ask for confirmation and never delete files on disk.
+  **TV episodes** are detected automatically from filename patterns (`S01E02`, `1x02`,
+  `Season 1 Episode 2`, …) or from `<episodedetails>` NFO sidecars, and appear under the
+  **Episodes** filter with season/episode shown on the card.
 - **Cover art** — each card shows the folder's poster art when present, in this lookup order:
   `<stem>-poster.<ext>`, any `*-poster.<ext>`, generic `poster` / `folder` / `cover`, then
   `<stem>.<ext>` as a last resort (`jpg`, `jpeg`, `png`, `webp`, `bmp`). Cards without art get a
@@ -111,6 +115,7 @@ While something is loaded (ignored while typing in a text field):
 - `Home` / `End` seek to the start / end of the current item
 - `F` / `F11` fullscreen, `Esc` leaves fullscreen
 - `[` / `]` subtitle delay −/+ 0.1 s while a subtitle track is selected
+- `{` / `}` (Shift + `[` / `]`) audio delay −/+ 0.1 s (audio/video sync)
 - `Ctrl+O` open a media file… (anywhere)
 - Single click on the picture: play/pause; double-click: fullscreen
 
