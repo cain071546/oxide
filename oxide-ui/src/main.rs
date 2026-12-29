@@ -1325,6 +1325,10 @@ enum ConfirmRemove {
 /// Action chosen from a library card's right-click menu.
 enum CardAction {
     Play(PathBuf),
+    /// Insert after the current queue item (or at front if nothing playing).
+    QueueNext(PathBuf),
+    /// Append to the end of the queue.
+    QueueLast(PathBuf),
     Scrape(MediaEntry),
     Remove(PathBuf),
     Reveal(PathBuf),
@@ -1350,6 +1354,8 @@ enum SortBy {
     Year,
     Rating,
     Runtime,
+    /// Recently added (newest first).
+    DateAdded,
 }
 
 impl SortBy {
@@ -1359,6 +1365,7 @@ impl SortBy {
             SortBy::Year => "Year (newest)",
             SortBy::Rating => "Rating",
             SortBy::Runtime => "Runtime (longest)",
+            SortBy::DateAdded => "Date Added (newest)",
         }
     }
 }
@@ -1521,6 +1528,9 @@ struct App {
     sub_cues: Vec<Cue>,
     /// Subtitle timing offset in seconds (positive = cues appear later).
     sub_delay_secs: f64,
+    /// Audio timing offset in seconds (positive = audio plays later than
+    /// video; applied as a seek offset when opening/resuming audio).
+    audio_delay_secs: f64,
     /// Selected audio track: index into `MediaInfo::audio_tracks` (0 = first).
     audio_track_sel: usize,
     /// Playback queue: the visible library cards in display order when a card
@@ -1645,6 +1655,7 @@ impl Default for App {
             sub_selected: 0,
             sub_cues: Vec::new(),
             sub_delay_secs: 0.0,
+            audio_delay_secs: 0.0,
             audio_track_sel: 0,
             queue: Vec::new(),
             queue_pos: 0,
@@ -2705,7 +2716,7 @@ impl App {
     /// `clock`/`paused_at` wall clock.
     fn elapsed_secs(&self) -> f64 {
         if let Some(audio) = &self.audio {
-            return audio.position();
+            return audio.position() + self.audio_delay_secs;
         }
         let base = self.paused_at;
         match &self.clock {
@@ -3017,11 +3028,12 @@ impl App {
         // file instead of jumping to the pre-mute level.
         let mut audio_note = String::new();
         let mut audio = if info.has_audio {
+            let audio_seek = resume.map(|r| self.audio_seek_target(r));
             match AudioPlayer::open_paused(
                 path,
                 &bin,
                 info.duration,
-                resume,
+                audio_seek,
                 info.audio_tracks.first().map(|t| t.index),
                 self.speed,
             ) {
@@ -3169,6 +3181,7 @@ impl App {
         self.sub_selected = 0;
         self.sub_cues.clear();
         self.sub_delay_secs = 0.0;
+        self.audio_delay_secs = 0.0;
         self.audio_track_sel = 0;
         self.gapless_pending = None;
         self.gapless_attempted = false;
@@ -3443,6 +3456,25 @@ impl App {
         }
     }
 
+    /// Insert `path` into the queue right after the current item (or at the
+    /// front if nothing is playing), without interrupting playback.
+    fn queue_insert_after_current(&mut self, path: &Path) {
+        let was_empty = self.queue.is_empty();
+        let insert_at = if was_empty { 0 } else { self.queue_pos + 1 };
+        self.queue.insert(insert_at, path.to_path_buf());
+        if was_empty {
+            self.queue_pos = 0;
+        } else if insert_at <= self.queue_pos {
+            // Inserted before or at current position: shift position forward.
+            self.queue_pos += 1;
+        }
+    }
+
+    /// Append `path` to the end of the queue.
+    fn queue_push(&mut self, path: &Path) {
+        self.queue.push(path.to_path_buf());
+    }
+
     /// Jump to the next item in the queue (N / Next button).
     fn play_next(&mut self, ctx: &egui::Context) {
         match self.advance_to_next(ctx) {
@@ -3614,8 +3646,10 @@ impl App {
         // `self.playing` via play()/pause(), which toggle_play keeps in
         // sync with the clock, so no explicit play() here: forcing play
         // would un-pause a paused seek.
+        // Compute the audio seek target before the mutable borrow of self.audio.
+        let audio_target = self.audio_seek_target(t);
         if let Some(audio) = self.audio.as_mut() {
-            if let Err(e) = audio.seek_to_at_speed(t, speed) {
+            if let Err(e) = audio.seek_to_at_speed(audio_target, speed) {
                 if let Some(mut dec) = new_decoder {
                     dec.stop();
                 }
@@ -3743,6 +3777,13 @@ impl App {
                 self.adjust_subtitle_delay(0.1);
             }
         }
+        // `{` / `}` (Shift + [ / ]): audio delay −/+ 0.1 s.
+        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::OpenBracket)) {
+            self.adjust_audio_delay(-0.1);
+        }
+        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::CloseBracket)) {
+            self.adjust_audio_delay(0.1);
+        }
         // Home/End: start / end of the current item (End only when the
         // duration is known; seeking to an unknown "end" is meaningless).
         if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
@@ -3764,6 +3805,34 @@ impl App {
         let rounded = (next * 10.0).round() / 10.0;
         self.sub_delay_secs = if rounded == 0.0 { 0.0 } else { rounded };
         self.status = format!("Subtitle delay {:+.1} s", self.sub_delay_secs);
+    }
+
+    /// Shift the audio timing by `delta` seconds (snapped to 0.1 s,
+    /// clamped to ±60 s). Positive values delay audio relative to video.
+    /// Applied as a seek offset on the audio sidecar.
+    fn adjust_audio_delay(&mut self, delta: f64) {
+        let next = (self.audio_delay_secs + delta).clamp(-60.0, 60.0);
+        let rounded = (next * 10.0).round() / 10.0;
+        self.audio_delay_secs = if rounded == 0.0 { 0.0 } else { rounded };
+        // Re-open audio at the adjusted offset so the new delay takes effect
+        // immediately without restarting video. Compute the seek target before
+        // the mutable borrow of `self.audio`.
+        let (_t, target) = {
+            let t = self.elapsed_secs();
+            let target = self.audio_seek_target(t);
+            (t, target)
+        };
+        if let Some(audio) = self.audio.as_mut() {
+            let _ = audio.seek_to_at_speed(target, self.speed);
+        }
+        self.status = format!("Audio delay {:+.1} s", self.audio_delay_secs);
+    }
+
+    /// Seek target for the audio sidecar, adjusted by the current audio delay.
+    /// A positive delay means audio runs late, so we start the sidecar earlier
+    /// (clamped at 0) to bring it back into sync with video.
+    fn audio_seek_target(&self, t: f64) -> f64 {
+        (t - self.audio_delay_secs).max(0.0)
     }
 
     /// Toggle mute, remembering the pre-mute level for unmute. Shared by the
@@ -4755,6 +4824,36 @@ impl App {
                         if plus.on_hover_text("Subtitles 0.1 s later ( ] )").clicked() {
                             self.adjust_subtitle_delay(0.1);
                         }
+
+                        // Audio delay (shown while audio is present).
+                        if self.audio.is_some() {
+                            let (ad_rect, _) =
+                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            paint_icon(ui.painter(), Icon::Music, ad_rect, TEXT_MUTED);
+                            let a_minus = icon_button(ui, Icon::Minus, 26.0, BtnKind::Ghost, true);
+                            if a_minus
+                                .on_hover_text("Audio 0.1 s earlier ( { )")
+                                .clicked()
+                            {
+                                self.adjust_audio_delay(-0.1);
+                            }
+                            let a_delay_color = if self.audio_delay_secs == 0.0 {
+                                TEXT_MUTED
+                            } else {
+                                ACCENT_LIGHT
+                            };
+                            ui.label(
+                                RichText::new(format!("{:+.1}s", self.audio_delay_secs))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(a_delay_color),
+                            )
+                            .on_hover_text("Audio delay ( { / } )");
+                            let a_plus = icon_button(ui, Icon::Plus, 26.0, BtnKind::Ghost, true);
+                            if a_plus.on_hover_text("Audio 0.1 s later ( } )").clicked() {
+                                self.adjust_audio_delay(0.1);
+                            }
+                        }
                     }
 
                     // Audio track selector (only for multi-audio files).
@@ -5459,6 +5558,7 @@ impl App {
                                 SortBy::Year,
                                 SortBy::Rating,
                                 SortBy::Runtime,
+                                SortBy::DateAdded,
                             ] {
                                 ui.selectable_value(&mut self.sort_by, opt, opt.label());
                             }
@@ -5952,6 +6052,31 @@ impl App {
                                 if e.kind != MediaKind::Movie {
                                     scrape_btn.on_hover_text("Only movies can be scraped");
                                 }
+                                // Queue management: play next or add to end.
+                                let queue_next = button_full(
+                                    ui,
+                                    "Play Next",
+                                    Some(Icon::Next),
+                                    BtnKind::Ghost,
+                                    true,
+                                    mw,
+                                );
+                                if queue_next.clicked() {
+                                    menu_action = Some(CardAction::QueueNext(e.path.clone()));
+                                    ui.close_menu();
+                                }
+                                let queue_last = button_full(
+                                    ui,
+                                    "Add to Queue",
+                                    Some(Icon::Plus),
+                                    BtnKind::Ghost,
+                                    true,
+                                    mw,
+                                );
+                                if queue_last.clicked() {
+                                    menu_action = Some(CardAction::QueueLast(e.path.clone()));
+                                    ui.close_menu();
+                                }
                                 #[cfg(windows)]
                                 if button_full(
                                     ui,
@@ -6018,6 +6143,14 @@ impl App {
             }
             match menu_action {
                 Some(CardAction::Play(path)) => self.play_from_library(ui.ctx(), &path),
+                Some(CardAction::QueueNext(path)) => {
+                    self.queue_insert_after_current(&path);
+                    self.status = "Queued next.".into();
+                }
+                Some(CardAction::QueueLast(path)) => {
+                    self.queue_push(&path);
+                    self.status = "Added to queue.".into();
+                }
                 Some(CardAction::Scrape(entry)) => {
                     let ctx = ui.ctx().clone();
                     self.start_scrape(vec![entry], &ctx);
@@ -6850,6 +6983,10 @@ fn sorted_order(entries: &[MediaEntry], sort_by: SortBy) -> Vec<usize> {
                 .unwrap_or(f64::NEG_INFINITY)
                 .partial_cmp(&x.effective_duration_secs().unwrap_or(f64::NEG_INFINITY))
                 .unwrap_or(std::cmp::Ordering::Equal),
+            SortBy::DateAdded => y
+                .added_at
+                .cmp(&x.added_at)
+                .then_with(|| by_title),
         };
         if primary == std::cmp::Ordering::Equal {
             by_title

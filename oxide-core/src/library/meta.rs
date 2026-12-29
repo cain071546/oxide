@@ -56,6 +56,10 @@ pub struct MediaEntry {
     pub kind: MediaKind,
     /// Display title.
     pub title: String,
+    /// Season number for episodes (`None` for movies/audio).
+    pub season: Option<u32>,
+    /// Episode number for episodes (`None` for movies/audio).
+    pub episode: Option<u32>,
     /// Release year, if known.
     pub year: Option<i32>,
     /// Plot / description.
