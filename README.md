@@ -1,5 +1,12 @@
 # Oxide
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/license/mit)
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue.svg)](https://github.com/cain071546/oxide/releases)
+[![Last commit](https://img.shields.io/github/last-commit/cain071546/oxide.svg)](https://github.com/cain071546/oxide/commits/main)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue.svg)](#build)
+[![Language](https://img.shields.io/badge/language-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](#tests)
+
 ![Oxide library view with poster art loaded](assets/screenshot.webp)
 
 A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for the UI, rodio for audio, SQLite for the library. The only network feature is the opt-in TMDB scraper.
