@@ -131,6 +131,58 @@ fn seek_to_midpoint_produces_frames() {
 }
 
 #[test]
+fn probe_and_extract_embedded_subtitle_tracks() {
+    let bin = resolve().expect("ffmpeg resolves");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("with_subs.mkv");
+    let srt = sample_clip().with_file_name("sample.srt");
+    assert!(srt.is_file(), "srt fixture present at {}", srt.display());
+
+    // Mux the sample clip with the SRT as an embedded English subtitle
+    // track (marked default, like a typical release MKV).
+    let status = std::process::Command::new(&bin.ffmpeg)
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(sample_clip())
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1:0", "-c", "copy", "-c:s", "srt"])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .args(["-disposition:s:0", "default"])
+        .arg(&out)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success(), "fixture mux succeeded");
+
+    let info = probe(&out, &bin);
+    assert!(info.has_video && info.has_audio, "base streams survive the mux");
+    assert_eq!(info.subtitle_tracks.len(), 1, "one embedded subtitle track");
+    let track = &info.subtitle_tracks[0];
+    assert_eq!(track.codec, "subrip");
+    assert_eq!(track.language.as_deref(), Some("eng"));
+    assert!(track.is_default, "disposition.default read from the probe");
+    assert!(!track.is_forced);
+    assert!(
+        track.label(0).contains("eng") && track.label(0).contains("subrip"),
+        "label: {}",
+        track.label(0)
+    );
+
+    // Extraction converts the stream to cues with absolute timings.
+    let cues = oxide_core::decode::load_embedded_cues(&out, &bin, track.index)
+        .expect("embedded cues extract");
+    assert_eq!(cues.len(), 2, "both fixture cues: {cues:?}");
+    assert_eq!(cues[0].start, Duration::from_millis(500));
+    assert!(cues[0].text.contains("Subtitle overlay test"));
+    assert_eq!(cues[1].text, "Second cue line.");
+
+    // A bogus stream index fails cleanly instead of hanging/erroring raw.
+    assert!(
+        oxide_core::decode::load_embedded_cues(&out, &bin, 99).is_err(),
+        "out-of-range stream index is an error"
+    );
+}
+
+#[test]
 fn probe_ignores_attached_pic_cover_art() {
     // A FLAC with embedded cover art carries a mjpeg "video" stream flagged
     // attached_pic. Probing must not report it as video (the player would

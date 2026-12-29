@@ -1,4 +1,5 @@
-//! External subtitle discovery + cue parsing (SRT / WebVTT / ASS / SSA).
+//! External subtitle discovery + cue parsing (SRT / WebVTT / ASS / SSA),
+//! plus extraction of embedded subtitle streams (MKV/MP4) via ffmpeg.
 //!
 //! Subtitles live next to the media as sidecar files. Discovery looks in the
 //! media file's own folder and ranks candidates:
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::DecodeError;
+use super::ffmpeg::FFmpegBin;
+use super::probe::run_with_timeout;
 
 /// One timed subtitle cue.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,13 +30,19 @@ pub struct Cue {
     pub text: String,
 }
 
-/// A discovered (or user-picked) subtitle file.
+/// A subtitle track offered by the picker: either an external sidecar file
+/// discovered next to the media (or picked by the user), or an embedded
+/// stream inside the media file itself.
 #[derive(Debug, Clone)]
 pub struct SubtitleTrack {
-    /// Path to the subtitle file.
+    /// External: the subtitle file. Embedded: the media file itself.
     pub path: PathBuf,
-    /// Display label (the file name).
+    /// Display label (file name for external tracks; a synthesized
+    /// language/codec label for embedded ones).
     pub label: String,
+    /// `Some(stream_index)` for embedded tracks (absolute container index,
+    /// for `ffmpeg -map 0:<index>` extraction); `None` for external files.
+    pub stream_index: Option<usize>,
 }
 
 /// Subtitle sidecar extensions recognised during discovery (lowercase).
@@ -93,6 +102,7 @@ pub fn find_subtitles(media: &Path) -> Vec<SubtitleTrack> {
             SubtitleTrack {
                 path,
                 label: name,
+                stream_index: None,
             },
         ));
     }
@@ -142,6 +152,44 @@ pub fn load_cues(path: &Path) -> Result<Vec<Cue>, DecodeError> {
     }
     let bytes = std::fs::read(path)?;
     Ok(parse_subtitles(&decode_text(&bytes)))
+}
+
+/// Extract and parse one *embedded* subtitle stream from `media`, converting
+/// it to SRT on the fly (`ffmpeg -map 0:<stream_index> -f srt pipe:1`). The
+/// conversion is whole-file (subtitles are small, and cue timings are
+/// absolute, so seeking needs no re-extraction) and inherits the same
+/// 20 MB cap and a timeout, so a hostile stream cannot hang or exhaust
+/// the player. Image-based tracks (PGS, VobSub, …) have no text to
+/// extract: ffmpeg yields no cues and this reports `Unsupported`.
+pub fn load_embedded_cues(
+    media: &Path,
+    bin: &FFmpegBin,
+    stream_index: usize,
+) -> Result<Vec<Cue>, DecodeError> {
+    let mut cmd = super::sidecar_command(&bin.ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-loglevel").arg("error")
+        .arg("-i").arg(media)
+        .arg("-map").arg(format!("0:{stream_index}"))
+        .arg("-f").arg("srt")
+        .arg("pipe:1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    let Some(bytes) = run_with_timeout(&mut cmd, Duration::from_secs(30), MAX_SUBTITLE_BYTES)
+    else {
+        return Err(DecodeError::Unsupported(format!(
+            "subtitle extraction failed or timed out (stream {stream_index})"
+        )));
+    };
+    let cues = parse_subtitles(&String::from_utf8_lossy(&bytes));
+    if cues.is_empty() {
+        return Err(DecodeError::Unsupported(format!(
+            "no extractable text cues in subtitle stream {stream_index} \
+             (image-based subtitle tracks cannot be overlaid as text)"
+        )));
+    }
+    Ok(cues)
 }
 
 /// Decode subtitle bytes as UTF-8, or as UTF-16 when a BOM says so.

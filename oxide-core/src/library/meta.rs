@@ -96,6 +96,17 @@ pub struct MediaEntry {
     pub nfo_mtime: i64,
     /// Size in bytes of the NFO sidecar at scan time (0 = none).
     pub nfo_size_bytes: i64,
+    /// Whether the viewer has finished this item (set on natural end,
+    /// cleared when a new in-progress position is saved or via the UI's
+    /// "mark as not watched"). Runtime state loaded from the settings
+    /// table by `Library::all`/`find_by_path`, not a media column.
+    pub watched: bool,
+    /// Saved resume position in seconds, when mid-watch (`None` = not in
+    /// progress). Same settings-table provenance as `watched`.
+    pub progress_secs: Option<f64>,
+    /// Unix seconds of the last progress save / finish (0 = never played
+    /// in a tracked session). Orders the Continue Watching shelf.
+    pub last_played_at: i64,
 }
 
 impl MediaEntry {

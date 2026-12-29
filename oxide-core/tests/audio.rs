@@ -182,6 +182,75 @@ fn audio_track_selection_maps_stream_and_keeps_position() {
 }
 
 #[test]
+fn gapless_append_transitions_without_the_sink_running_dry() {
+    let path = sample_clip();
+    let bin = resolve().expect("ffmpeg resolves");
+    let info = probe(&path, &bin);
+    let total = info.duration.expect("duration").as_secs_f64();
+    assert!(total > 4.0);
+
+    // Start 0.6s before the end and queue the same clip gaplessly behind it.
+    let mut player = AudioPlayer::open(
+        &path,
+        &bin,
+        info.duration,
+        Some(total - 0.6),
+        None,
+        1.0,
+    )
+    .expect("audio opens near the end");
+    assert!(!player.has_pending_gapless());
+    player
+        .append_next(&path, &bin, info.duration, None, None, 1.0)
+        .expect("gapless append works");
+    assert!(player.has_pending_gapless());
+    // A second successor is refused while one is queued.
+    assert!(player.append_next(&path, &bin, info.duration, None, None, 1.0).is_err());
+
+    // Tracking stays with the first source until it exhausts (position is
+    // still near the end, not reset), then promotes to the successor.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut transitioned = false;
+    while Instant::now() < deadline {
+        if player.poll_gapless_transition() {
+            transitioned = true;
+            break;
+        }
+        // The sink must never run dry across the transition.
+        assert!(!player.is_finished(), "sink ran dry during gapless transition");
+        let pos = player.position();
+        assert!(
+            pos > total - 0.9,
+            "position stays on the first source until promotion, got {pos}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(transitioned, "gapless transition happened");
+    assert!(!player.has_pending_gapless());
+    assert!(player.is_playing(), "still playing after transition");
+    assert!(
+        player.position() < 0.6,
+        "successor position starts near zero, got {}",
+        player.position()
+    );
+    // And it keeps advancing on the successor.
+    let before = player.position();
+    assert!(
+        wait_until(Duration::from_secs(3), || player.position() > before + 0.15),
+        "successor advances, got {}",
+        player.position()
+    );
+
+    // Seeking discards a queued successor instead of playing it later.
+    player
+        .append_next(&path, &bin, info.duration, None, None, 1.0)
+        .expect("second append works");
+    player.seek_to(1.0).expect("seek works");
+    assert!(!player.has_pending_gapless(), "seek discards the successor");
+    player.stop();
+}
+
+#[test]
 fn audio_at_double_speed_reports_media_position_and_paused_open_stays_silent() {
     let path = sample_clip();
     let bin = resolve().expect("ffmpeg resolves");

@@ -28,10 +28,14 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   the current sorted/filtered order; dropping several files queues them in drop order; opening
   from the address bar or file picker plays that single file. Previous/Next buttons and `P` / `N`
   walk the queue, and playback auto-advances when a file ends, skipping missing/unplayable
-  entries. The transport bar's **speed button** cycles playback rate (0.5×–2×, pitch-preserved
-  via `atempo`), **shuffle** plays the queue in a random order (turning it off restores the
-  original order, keeping the current item), and **repeat** cycles off → all → one. Seeking and
-  speed changes keep the paused state when paused. Explicit **Stop** ends the playback session
+  entries. Audio-only tracks hand over **gaplessly**: the next track's audio is queued into the
+  same output sink before the current one ends, so album playback has no gap (repeat-one loops
+  seamlessly too). Dropping a `.m3u`/`.m3u8` playlist (or picking one in the file dialog, or
+  typing its path) queues its local entries in file order. The transport bar's **speed button**
+  cycles playback rate (0.5×–2×, pitch-preserved via `atempo`), **shuffle** plays the queue in a
+  random order (turning it off restores the original order, keeping the current item), and
+  **repeat** cycles off → all → one. Seeking and speed changes keep the paused state when paused.
+  Explicit **Stop** ends the playback session
   and clears the queue. Viewed progress is
   saved in `library.db` every 5 seconds and on pause, stop, seek and natural end; reopening a
   long film resumes where you left off (after the first 5 s and outside the last 15 s), and
@@ -46,7 +50,10 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   → other subtitles in the folder. An exact-stem or same-stem language match is auto-selected;
   unrelated subtitles that merely share the folder stay available in the picker but are never
   picked for you. SRT, WebVTT and ASS/SSA are parsed (UTF-8, or UTF-16 with a byte-order mark;
-  ASS override tags are stripped and `\N` becomes a line break). The **Subs** picker switches
+  ASS override tags are stripped and `\N` becomes a line break). **Embedded** subtitle streams
+  (MKV/MP4) also appear in the picker, extracted via ffmpeg; a stream flagged default/forced
+  auto-selects when no external match exists, and image-based tracks (PGS/VobSub) report that
+  they can't be overlaid as text. The **Subs** picker switches
   tracks or turns them off; **Load subtitle file…** lets you pick any subtitle file yourself, as
   does dropping one onto the playing video. While a track is active, the `−` / `+` buttons (or
   `[` / `]`) shift subtitle timing in 0.1 s steps (±60 s) to fix out-of-sync subtitles. Cues are
@@ -64,9 +71,13 @@ A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for t
   followed.
   Scans and rescans run on a background thread with progress and a Cancel button (the window
   stays responsive), and dropping a folder scans it. The header has search (`/` focuses it), kind
-  filter chips (**All**, **Movies**, **Episodes**, **Audio**) and sorting by **Title**, **Year
-  (newest)**, **Rating** or **Runtime (longest)**. Click a card to play; **Stop** returns to the
-  library. Right-clicking a card opens a menu: **Play**, **Scrape from TMDB…** (movies only),
+  filter chips (**All**, **Movies**, **Episodes**, **Audio**, **Continue**) and sorting by
+  **Title**, **Year (newest)**, **Rating** or **Runtime (longest)**. Click a card to play;
+  **Stop** returns to the library. Finishing a film marks it **watched** (green check badge;
+  in-progress cards show a progress bar instead), and the unfiltered library shows a
+  **Continue Watching** shelf — half-watched items, most recently played first, with time
+  remaining. Right-clicking a card opens a menu: **Play**, **Mark as (not) watched**,
+  **Scrape from TMDB…** (movies only),
   **Show in Explorer** (Windows; opens the containing folder elsewhere), **Copy path** and
   **Remove from library…**. Removals ask for confirmation and never delete files on disk.
 - **Cover art** — each card shows the folder's poster art when present, in this lookup order:
@@ -156,14 +167,16 @@ decode/render hot paths.
 
 ## Tests
 
-`cargo test --workspace` — sidecar video + audio decode (including transactional seek and
-playback-speed), subtitle parsing/discovery (SRT/WebVTT/ASS), NFO parsing, embedded-tag probing,
-SQLite store and scanner tests (including NFO-only edits, symlinks and cancellation) against
-fixtures in `tools/testMedia/`, scraper tests (matching, NFO round-trip, DB migration, atomic
-sidecar writes, and a full HTTP scrape against a loopback TMDB mock), and UI-side tests (poster
-cache/worker, virtualized library rendering, Now Playing cover loading, playback queue,
-shuffle/repeat, transactional Next/auto-advance failure handling, paused seek/speed changes,
-dropped subtitles, resume thresholds and subtitle delay). The optional live smoke
+`cargo test --workspace` — sidecar video + audio decode (including transactional seek,
+playback-speed and gapless transitions), subtitle parsing/discovery (SRT/WebVTT/ASS) and
+embedded-track extraction, playlist parsing, NFO parsing, embedded-tag probing, SQLite store
+(watched/progress/last-played state) and scanner tests (including NFO-only edits, symlinks and
+cancellation) against fixtures in `tools/testMedia/`, scraper tests (matching, NFO round-trip,
+DB migration, atomic sidecar writes, and a full HTTP scrape against a loopback TMDB mock), and
+UI-side tests (poster cache/worker, virtualized library rendering, Continue Watching shelf,
+Now Playing cover loading, playback queue, shuffle/repeat, transactional Next/auto-advance
+failure handling, paused seek/speed changes, dropped subtitles/playlists, gapless queue
+handover, resume thresholds and subtitle delay). The optional live smoke
 test hits the real TMDB API and is ignored by default:
 
 ```

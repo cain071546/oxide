@@ -88,6 +88,52 @@ impl AudioTrackInfo {
     }
 }
 
+/// One subtitle stream in a media file (for the embedded-track picker).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleTrackInfo {
+    /// Absolute stream index in the container (for `ffmpeg -map 0:<index>`).
+    pub index: usize,
+    /// Codec name, e.g. `subrip`, `ass`, `mov_text`, `hdmv_pgs_subtitle`.
+    pub codec: String,
+    /// Stream title tag, if the file carries one.
+    pub title: Option<String>,
+    /// Stream language tag (ISO 639), if present.
+    pub language: Option<String>,
+    /// `disposition.default` — the muxer's preferred subtitle track.
+    pub is_default: bool,
+    /// `disposition.forced` — shown only for foreign-language dialogue.
+    pub is_forced: bool,
+}
+
+impl SubtitleTrackInfo {
+    fn name(&self, ordinal: usize) -> String {
+        let usable = |s: &String| !s.trim().is_empty() && !s.eq_ignore_ascii_case("und");
+        self.title
+            .as_ref()
+            .filter(|s| usable(s))
+            .cloned()
+            .or_else(|| self.language.as_ref().filter(|s| usable(s)).cloned())
+            .unwrap_or_else(|| format!("Track {}", ordinal + 1))
+    }
+
+    /// Human label for track pickers, e.g. `English · subrip` or
+    /// `Commentary (forced) · ass`. Forced tracks get an explicit marker
+    /// because they behave differently (sparse, dialogue-only cues).
+    pub fn label(&self, ordinal: usize) -> String {
+        let name = self.name(ordinal);
+        let name = if self.is_forced {
+            format!("{name} (forced)")
+        } else {
+            name
+        };
+        if self.codec.is_empty() {
+            name
+        } else {
+            format!("{name} · {}", self.codec)
+        }
+    }
+}
+
 /// Everything Oxide wants to know about a media file before playing it.
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -115,6 +161,9 @@ pub struct MediaInfo {
     pub audio_channels: u16,
     /// All audio streams in the file (empty if none), in container order.
     pub audio_tracks: Vec<AudioTrackInfo>,
+    /// All embedded subtitle streams (empty if none), in container order.
+    /// Attached-pic video streams are not subtitles and never appear here.
+    pub subtitle_tracks: Vec<SubtitleTrackInfo>,
     /// Embedded container tags (title / artist / album / genre / date / …).
     pub tags: MediaTags,
 }
@@ -135,6 +184,7 @@ impl MediaInfo {
             audio_sample_rate: 0,
             audio_channels: 0,
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             tags: MediaTags::default(),
         }
     }
@@ -185,7 +235,9 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
         // ever blocking on a full stderr pipe while we poll try_wait.
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    let output = run_with_timeout(&mut cmd, PROBE_TIMEOUT);
+    // Probe JSON is small; cap it so a file with megabytes of bogus tag
+    // metadata cannot exhaust memory while being drained.
+    let output = run_with_timeout(&mut cmd, PROBE_TIMEOUT, 16 * 1024 * 1024);
 
     let Some(stdout) = output else {
         return MediaInfo {
@@ -313,6 +365,32 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
                         channels,
                     });
                 }
+                Some("subtitle") => {
+                    let tag = |key: &str| {
+                        stream
+                            .pointer(&format!("/tags/{key}"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    info.subtitle_tracks.push(SubtitleTrackInfo {
+                        index: stream
+                            .pointer("/index")
+                            .and_then(|v| v.as_u64())
+                            .map(|i| i as usize)
+                            .unwrap_or(position),
+                        codec: stream
+                            .pointer("/codec_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        title: tag("title"),
+                        language: tag("language"),
+                        is_default: disposition_flag(stream, "default"),
+                        is_forced: disposition_flag(stream, "forced"),
+                    });
+                }
                 _ => {}
             }
         }
@@ -346,14 +424,20 @@ pub fn probe(path: &Path, bin: &FFmpegBin) -> MediaInfo {
 
 /// Run `cmd` (already configured with piped stdout) and return its stdout,
 /// killing it if it does not finish within `timeout`. Stdout is drained on
-/// a helper thread so a chatty probe cannot deadlock on a full pipe while
-/// we poll `try_wait`. `None` on spawn failure, timeout or read error.
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+/// a helper thread (capped at `max_bytes`) so a chatty child cannot
+/// deadlock on a full pipe while we poll `try_wait`, and cannot exhaust
+/// memory with an unbounded body. `None` on spawn failure, timeout,
+/// oversized output or read error.
+pub(crate) fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = stdout.take(max_bytes + 1).read_to_end(&mut buf);
         buf
     });
     let deadline = Instant::now() + timeout;
@@ -374,8 +458,8 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
         return None;
     }
     match reader.join() {
-        Ok(buf) => Some(buf),
-        Err(_) => None,
+        Ok(buf) if (buf.len() as u64) <= max_bytes => Some(buf),
+        _ => None,
     }
 }
 
@@ -389,13 +473,19 @@ fn parse_seconds(s: &str) -> Option<Duration> {
     }
 }
 
-/// Whether an ffprobe stream object is attached-pic cover art
-/// (`disposition.attached_pic`), which is a still image, not video.
-fn is_attached_pic(stream: &serde_json::Value) -> bool {
-    match stream.pointer("/disposition/attached_pic") {
+/// Whether an ffprobe stream object's `disposition.<key>` flag is set
+/// (ffprobe reports 0/1 integers; tolerate booleans too).
+fn disposition_flag(stream: &serde_json::Value, key: &str) -> bool {
+    match stream.pointer(&format!("/disposition/{key}")) {
         Some(v) => v.as_i64().map(|n| n != 0).unwrap_or(false) || v.as_bool() == Some(true),
         None => false,
     }
+}
+
+/// Whether an ffprobe stream object is attached-pic cover art
+/// (`disposition.attached_pic`), which is a still image, not video.
+fn is_attached_pic(stream: &serde_json::Value) -> bool {
+    disposition_flag(stream, "attached_pic")
 }
 
 /// Parse an FFmpeg rational frame rate (`"30/1"`, `"30000/1001"`).

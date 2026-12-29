@@ -316,6 +316,11 @@ fn scan_one(lib: &mut Library, path: &Path, ext: &str, bin: &FFmpegBin, report: 
         scraped_at: 0,
         nfo_mtime,
         nfo_size_bytes,
+        // Filled back from the settings table by `upsert` (a rescan must
+        // not forget watched/progress state).
+        watched: false,
+        progress_secs: None,
+        last_played_at: 0,
     };
 
     match lib.upsert(&mut entry) {

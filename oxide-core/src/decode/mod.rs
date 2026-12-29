@@ -6,14 +6,18 @@
 
 pub mod audio;
 pub mod ffmpeg;
+pub mod playlist;
 pub mod probe;
 pub mod subtitle;
 pub mod video;
 
 pub use audio::{AudioPlayer, CHANNELS, SAMPLE_RATE};
 pub use ffmpeg::{FFmpegBin, resolve};
-pub use probe::{AudioTrackInfo, MediaInfo, probe};
-pub use subtitle::{Cue, SubtitleTrack, find_subtitles, load_cues, parse_subtitles};
+pub use playlist::{load_playlist, parse_playlist};
+pub use probe::{AudioTrackInfo, MediaInfo, SubtitleTrackInfo, probe};
+pub use subtitle::{
+    Cue, SubtitleTrack, find_subtitles, load_cues, load_embedded_cues, parse_subtitles,
+};
 pub use video::{MAX_DECODE_DIM, VideoDecoder, VideoFrame};
 
 /// Build a [`std::process::Command`] for a console sidecar (`ffmpeg` /

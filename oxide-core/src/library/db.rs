@@ -181,6 +181,7 @@ impl Library {
         entry.scraped_at = scraped_at;
         entry.nfo_mtime = nfo_mtime;
         entry.nfo_size_bytes = nfo_size_bytes;
+        self.apply_playback_state(entry);
         Ok(())
     }
 
@@ -198,6 +199,14 @@ impl Library {
         for row in rows {
             out.push(row?);
         }
+        drop(stmt);
+        let (progress, watched, last_played) = self.playback_state()?;
+        for entry in &mut out {
+            let key = entry.path.to_string_lossy();
+            entry.progress_secs = progress.get(key.as_ref()).copied();
+            entry.watched = watched.contains(key.as_ref());
+            entry.last_played_at = last_played.get(key.as_ref()).copied().unwrap_or(0);
+        }
         Ok(out)
     }
 
@@ -209,9 +218,12 @@ impl Library {
                     tmdb_id, scraped_at, nfo_mtime, nfo_size_bytes
              FROM media WHERE path = ?1",
         )?;
-        let entry = stmt
+        let mut entry = stmt
             .query_row(params![path.to_string_lossy()], row_to_entry)
             .optional()?;
+        if let Some(e) = entry.as_mut() {
+            self.apply_playback_state(e);
+        }
         Ok(entry)
     }
 
@@ -223,10 +235,7 @@ impl Library {
             "DELETE FROM media WHERE path = ?1",
             params![path.to_string_lossy()],
         )?;
-        self.conn.execute(
-            "DELETE FROM settings WHERE key = ?1",
-            params![progress_key(path)],
-        )?;
+        delete_playback_state(&self.conn, &path.to_string_lossy())?;
         Ok(n > 0)
     }
 
@@ -244,12 +253,9 @@ impl Library {
                     "DELETE FROM media WHERE path = ?1",
                     params![&path],
                 )?;
-                // Drop the orphaned resume position too, or the settings
+                // Drop the orphaned playback state too, or the settings
                 // table grows forever with progress for files long gone.
-                self.conn.execute(
-                    "DELETE FROM settings WHERE key = ?1",
-                    params![format!("progress:{path}")],
-                )?;
+                delete_playback_state(&self.conn, &path)?;
             }
         }
         Ok(removed)
@@ -293,10 +299,7 @@ impl Library {
                     "DELETE FROM media WHERE path = ?1",
                     params![&p],
                 )?;
-                self.conn.execute(
-                    "DELETE FROM settings WHERE key = ?1",
-                    params![format!("progress:{p}")],
-                )?;
+                delete_playback_state(&self.conn, &p)?;
             }
         }
         Ok(removed)
@@ -366,11 +369,115 @@ impl Library {
             self.set_setting(&key, "")
         }
     }
+
+    /// Mark `path` watched (or clear the mark). Watched state is a
+    /// settings entry, independent of the media row, like progress.
+    pub fn set_watched(&mut self, path: &Path, watched: bool) -> Result<(), LibError> {
+        let key = watched_key(path);
+        if watched {
+            self.set_setting(&key, "1")
+        } else {
+            self.set_setting(&key, "")
+        }
+    }
+
+    /// Whether `path` is currently marked watched.
+    pub fn is_watched(&self, path: &Path) -> Result<bool, LibError> {
+        Ok(self.setting(&watched_key(path))?.is_some_and(|v| v == "1"))
+    }
+
+    /// Record when `path` was last played (Unix seconds; 0 clears). Used
+    /// to order the Continue Watching shelf most-recently-played first.
+    pub fn set_last_played(&mut self, path: &Path, unix_secs: i64) -> Result<(), LibError> {
+        let key = last_played_key(path);
+        if unix_secs > 0 {
+            self.set_setting(&key, &unix_secs.to_string())
+        } else {
+            self.set_setting(&key, "")
+        }
+    }
+
+    /// Fill an entry's playback-state fields (watched / progress /
+    /// last-played) from the settings table.
+    fn apply_playback_state(&self, entry: &mut MediaEntry) {
+        entry.progress_secs = self.progress(&entry.path).ok().flatten();
+        entry.watched = self.is_watched(&entry.path).unwrap_or(false);
+        entry.last_played_at = self
+            .setting(&last_played_key(&entry.path))
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+    }
+
+    /// Playback state for every path at once (for `Library::all`): one
+    /// settings scan instead of three queries per entry.
+    fn playback_state(
+        &self,
+    ) -> Result<
+        (
+            std::collections::HashMap<String, f64>,
+            std::collections::HashSet<String>,
+            std::collections::HashMap<String, i64>,
+        ),
+        LibError,
+    > {
+        let mut progress = std::collections::HashMap::new();
+        let mut watched = std::collections::HashSet::new();
+        let mut last_played = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (key, value) = row?;
+            if let Some(path) = key.strip_prefix("progress:") {
+                if let Ok(secs) = value.trim().parse::<f64>() {
+                    if secs.is_finite() && secs > 0.0 {
+                        progress.insert(path.to_string(), secs);
+                    }
+                }
+            } else if let Some(path) = key.strip_prefix("watched:") {
+                if value == "1" {
+                    watched.insert(path.to_string());
+                }
+            } else if let Some(path) = key.strip_prefix("lastplayed:") {
+                if let Ok(secs) = value.trim().parse::<i64>() {
+                    if secs > 0 {
+                        last_played.insert(path.to_string(), secs);
+                    }
+                }
+            }
+        }
+        Ok((progress, watched, last_played))
+    }
 }
 
 /// Settings key under which a media file's resume position is stored.
 fn progress_key(path: &Path) -> String {
     format!("progress:{}", path.to_string_lossy())
+}
+
+/// Settings key for a media file's watched flag.
+fn watched_key(path: &Path) -> String {
+    format!("watched:{}", path.to_string_lossy())
+}
+
+/// Settings key for a media file's last-played timestamp (Unix seconds).
+fn last_played_key(path: &Path) -> String {
+    format!("lastplayed:{}", path.to_string_lossy())
+}
+
+/// Delete every playback-state settings entry for a path string (progress,
+/// watched, last-played) — used when its library row goes away.
+fn delete_playback_state(conn: &Connection, path: &str) -> rusqlite::Result<()> {
+    for prefix in ["progress:", "watched:", "lastplayed:"] {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("{prefix}{path}")],
+        )?;
+    }
+    Ok(())
 }
 
 /// Bring databases created by older Oxide versions up to the current schema.
@@ -445,5 +552,10 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<MediaEntry> {
         scraped_at: row.get(18)?,
         nfo_mtime: row.get(19)?,
         nfo_size_bytes: row.get(20)?,
+        // Playback state lives in the settings table; `all`/`find_by_path`
+        // fill these in after mapping the row.
+        watched: false,
+        progress_secs: None,
+        last_played_at: 0,
     })
 }

@@ -75,6 +75,11 @@ const WARN: Color32 = Color32::from_rgb(245, 180, 84);
 /// on mouse movement. Matches the two-row bar's rendered height.
 const TRANSPORT_BAR_H: f32 = 98.0;
 
+/// How much of a track's tail may remain before its gapless successor is
+/// queued into the audio sink. Long enough to probe + spawn the successor
+/// sidecar, short enough that its feeder doesn't buffer much audio.
+const GAPLESS_PRELOAD_SECS: f64 = 3.0;
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1324,6 +1329,17 @@ enum CardAction {
     Remove(PathBuf),
     Reveal(PathBuf),
     CopyPath(PathBuf),
+    /// Set (true) or clear (false) the watched mark for a path.
+    SetWatched(PathBuf, bool),
+}
+
+/// A gapless audio successor queued in the current `AudioPlayer` (see
+/// `try_start_gapless`): the queue slot it belongs to and the probed
+/// metadata the UI swaps to when the transition fires.
+struct GaplessPending {
+    target_pos: usize,
+    info: MediaInfo,
+    resume: Option<f64>,
 }
 
 /// Library card ordering (header dropdown).
@@ -1482,6 +1498,9 @@ struct App {
     sort_by: SortBy,
     /// Library kind filter (`None` = all kinds).
     kind_filter: Option<MediaKind>,
+    /// Continue Watching filter: show only entries with a saved resume
+    /// position well inside the runtime (orthogonal to the kind chips).
+    continue_only: bool,
     /// First click of a possible double-click on the video picture,
     /// awaiting the second: single click = pause (after the 250 ms
     /// disambiguation delay), double click = fullscreen.
@@ -1521,6 +1540,13 @@ struct App {
     shuffle: bool,
     /// Original queue + index map while `shuffle` has reordered `queue`.
     shuffle_state: Option<ShuffleState>,
+    /// Gapless audio successor queued in the audio player, awaiting the
+    /// current source's exhaustion (audio-only playback only).
+    gapless_pending: Option<GaplessPending>,
+    /// Whether a gapless preload was already attempted for the current
+    /// item (success sets `gapless_pending`; failure shouldn't retry
+    /// probing every frame until the item changes).
+    gapless_attempted: bool,
     /// Last time playback progress was written to the library settings.
     last_progress_save: Instant,
     /// Poster file resolved for each media path (`None` = folder has no art).
@@ -1609,6 +1635,7 @@ impl Default for App {
             search: String::new(),
             sort_by: SortBy::Title,
             kind_filter: None,
+            continue_only: false,
             pending_click_at: None,
             last_activity: Instant::now(),
             last_pointer_pos: None,
@@ -1625,6 +1652,8 @@ impl Default for App {
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             shuffle_state: None,
+            gapless_pending: None,
+            gapless_attempted: false,
             last_progress_save: Instant::now(),
             poster_paths: HashMap::new(),
             poster_textures: HashMap::new(),
@@ -1746,7 +1775,13 @@ impl App {
     /// Uses the precomputed lowercase haystacks when they match `entries`
     /// (the normal case after a library reload); falls back to the entry's
     /// own matcher for entries assigned directly (tests).
-    fn entry_visible(&self, idx: usize, needle: &str, kind_filter: Option<MediaKind>) -> bool {
+    fn entry_visible(
+        &self,
+        idx: usize,
+        needle: &str,
+        kind_filter: Option<MediaKind>,
+        continue_only: bool,
+    ) -> bool {
         let Some(entry) = self.entries.get(idx) else {
             return false;
         };
@@ -1754,6 +1789,9 @@ impl App {
             if entry.kind != kind {
                 return false;
             }
+        }
+        if continue_only && !in_progress(entry) {
+            return false;
         }
         if needle.is_empty() {
             return true;
@@ -1775,6 +1813,7 @@ impl App {
         exts.extend_from_slice(library::AUDIO_EXTS);
         if let Some(file) = rfd::FileDialog::new()
             .add_filter("Media", &exts)
+            .add_filter("Playlists", &["m3u", "m3u8"])
             .pick_file()
         {
             self.path_input = file.to_string_lossy().into_owned();
@@ -2675,22 +2714,69 @@ impl App {
         }
     }
 
-    /// Path of the currently selected subtitle track (None when off).
-    fn selected_subtitle_path(&self) -> Option<&Path> {
+    /// The currently selected subtitle track (None when off).
+    fn selected_subtitle_track(&self) -> Option<&SubtitleTrack> {
         if self.sub_selected == 0 {
             return None;
         }
-        self.sub_tracks
-            .get(self.sub_selected - 1)
-            .map(|t| t.path.as_path())
+        self.sub_tracks.get(self.sub_selected - 1)
     }
 
-    /// (Re)load the cues of the selected subtitle track.
+    /// (Re)load the cues of the selected subtitle track. External tracks
+    /// parse from their file; embedded tracks are extracted from the media
+    /// (converted to SRT by ffmpeg) — image-based embedded tracks report
+    /// why they have no cues instead of failing silently.
     fn load_selected_subtitles(&mut self) {
-        self.sub_cues = match self.selected_subtitle_path().map(|p| p.to_path_buf()) {
-            Some(path) => decode::load_cues(&path).unwrap_or_default(),
-            None => Vec::new(),
+        let Some(track) = self.selected_subtitle_track().cloned() else {
+            self.sub_cues = Vec::new();
+            return;
         };
+        if let Some(stream_index) = track.stream_index {
+            match decode::resolve() {
+                Some(bin) => match decode::load_embedded_cues(&track.path, &bin, stream_index) {
+                    Ok(cues) => self.sub_cues = cues,
+                    Err(e) => {
+                        self.sub_cues = Vec::new();
+                        self.status = format!("Embedded subtitles ({}): {e}", track.label);
+                    }
+                },
+                None => {
+                    self.sub_cues = Vec::new();
+                    self.status =
+                        "Embedded subtitles unavailable — FFmpeg not found.".into();
+                }
+            }
+        } else {
+            self.sub_cues = decode::load_cues(&track.path).unwrap_or_default();
+        }
+    }
+
+    /// Build the subtitle track list for a just-opened file: ranked external
+    /// sidecars first, then embedded streams from the probe. Auto-selection:
+    /// a matching external sidecar wins; otherwise a default/forced embedded
+    /// track (the muxer's stated preference); otherwise none (unrelated
+    /// folder subtitles are never forced on the viewer).
+    fn setup_subtitles_for(&mut self, media: &Path, embedded: &[decode::SubtitleTrackInfo]) {
+        let external = decode::find_subtitles(media);
+        let external_sel = subtitle_auto_select(media, &external);
+        let external_count = external.len();
+        self.sub_tracks = external;
+        for (i, track) in embedded.iter().enumerate() {
+            self.sub_tracks.push(SubtitleTrack {
+                path: media.to_path_buf(),
+                label: format!("Embedded · {}", track.label(i)),
+                stream_index: Some(track.index),
+            });
+        }
+        self.sub_selected = if external_sel > 0 {
+            external_sel
+        } else {
+            match embedded.iter().position(|t| t.is_default || t.is_forced) {
+                Some(pos) => external_count + pos + 1,
+                None => 0,
+            }
+        };
+        self.load_selected_subtitles();
     }
 
     /// Let the user pick their own subtitle file (.srt/.vtt/.ass/.ssa), add
@@ -2715,12 +2801,17 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| file.display().to_string());
-        match self.sub_tracks.iter().position(|t| t.path == file) {
+        match self
+            .sub_tracks
+            .iter()
+            .position(|t| t.stream_index.is_none() && t.path == file)
+        {
             Some(pos) => self.sub_selected = pos + 1,
             None => {
                 self.sub_tracks.push(SubtitleTrack {
                     path: file.clone(),
                     label: label.clone(),
+                    stream_index: None,
                 });
                 self.sub_selected = self.sub_tracks.len();
             }
@@ -2752,8 +2843,34 @@ impl App {
             .filter(|c| pos >= c.start.as_secs_f64())
     }
 
+    /// Open an `.m3u`/`.m3u8` playlist file (address bar / picker): its
+    /// local entries become the queue, in file order. Returns whether the
+    /// path was treated as a playlist at all.
+    fn open_playlist(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        if !is_playlist_path(path) {
+            return false;
+        }
+        match decode::load_playlist(path) {
+            Ok(entries) if !entries.is_empty() => {
+                self.open_queued(ctx, entries, 0);
+            }
+            Ok(_) => {
+                self.status =
+                    "Playlist has no playable local entries (only comments or remote streams)."
+                        .into();
+            }
+            Err(e) => {
+                self.status = format!("Could not read playlist: {e}");
+            }
+        }
+        true
+    }
+
     /// Open a single media file on its own (address bar / file picker).
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.open_playlist(ctx, path) {
+            return;
+        }
         let prev_queue = std::mem::take(&mut self.queue);
         let prev_pos = self.queue_pos;
         let prev_shuffle_state = self.shuffle_state.take();
@@ -2800,11 +2917,12 @@ impl App {
     fn library_queue_for(&mut self, path: &Path) -> (Vec<PathBuf>, usize) {
         let needle = self.search.trim().to_lowercase();
         let kind = self.kind_filter;
+        let continue_only = self.continue_only;
         let order = self.display_order().to_vec();
         let mut queue = Vec::new();
         let mut start = 0usize;
         for idx in order {
-            if !self.entry_visible(idx, &needle, kind) {
+            if !self.entry_visible(idx, &needle, kind, continue_only) {
                 continue;
             }
             let entry_path = &self.entries[idx].path;
@@ -2923,6 +3041,9 @@ impl App {
             None
         };
 
+        // Embedded subtitle metadata survives the `info` move below.
+        let embedded_subtitles = info.subtitle_tracks.clone();
+
         // Both replacement streams are live: now tear down the outgoing
         // session (persisting its playback position) and swap in the new one.
         self.stop_playback();
@@ -2941,17 +3062,17 @@ impl App {
         self.anchor = start_at;
         self.shown = 0;
         self.ended = false;
+        self.gapless_pending = None;
+        self.gapless_attempted = false;
         self.last_progress_save = Instant::now();
         // Keep the address field in sync with what is actually playing
         // (clicking a library card used to leave stale text in it).
         self.path_input = path.display().to_string();
-        // Subtitle sidecars next to the file: auto-select the best *match*.
-        // Discovery also lists unrelated folder subtitles (ranked last, for
-        // the picker), but those must not be auto-selected — in a shared
-        // movie folder that would show another film's dialogue.
-        self.sub_tracks = decode::find_subtitles(path);
-        self.sub_selected = subtitle_auto_select(path, &self.sub_tracks);
-        self.load_selected_subtitles();
+        // Subtitles: external sidecars next to the file (auto-select the
+        // best *match* — unrelated folder subtitles stay in the picker but
+        // are never forced on the viewer) plus embedded streams (a
+        // default/forced one auto-selects when no external match exists).
+        self.setup_subtitles_for(path, &embedded_subtitles);
         self.status = match resume {
             Some(t) => format!("Playing {name}{audio_note} — resumed at {}", fmt_secs(t)),
             None => format!("Playing {name}{audio_note}"),
@@ -2985,6 +3106,15 @@ impl App {
                 folders.push(path);
             } else if path.is_file() && is_subtitle_path(&path) {
                 subtitles.push(path);
+            } else if path.is_file() && is_playlist_path(&path) {
+                // A dropped playlist expands into the queue at its drop
+                // position, in file order.
+                match decode::load_playlist(&path) {
+                    Ok(entries) => files.extend(entries),
+                    Err(e) => {
+                        self.status = format!("Could not read playlist {}: {e}", path.display());
+                    }
+                }
             } else if path.is_file() {
                 files.push(path);
             }
@@ -3040,6 +3170,8 @@ impl App {
         self.sub_cues.clear();
         self.sub_delay_secs = 0.0;
         self.audio_track_sel = 0;
+        self.gapless_pending = None;
+        self.gapless_attempted = false;
     }
 
     /// Explicit Stop (transport button): tear down playback and end the
@@ -3049,6 +3181,9 @@ impl App {
         self.queue.clear();
         self.queue_pos = 0;
         self.shuffle_state = None;
+        // Reload so watched/progress badges and the Continue shelf reflect
+        // the session that just ended.
+        self.refresh_library();
     }
 
     /// Write (or clear, when not worth resuming) the playback position of
@@ -3059,6 +3194,17 @@ impl App {
         };
         let secs = progress_to_save(elapsed, total, ended).unwrap_or(0.0);
         let _ = lib.set_progress(path, secs);
+        // Watched/last-played bookkeeping rides along with every save:
+        // finishing marks watched; a mid-watch save clears any stale
+        // watched mark (replaying a finished film puts it back in
+        // Continue Watching) and stamps recency for shelf ordering.
+        if ended {
+            let _ = lib.set_watched(path, true);
+            let _ = lib.set_last_played(path, unix_now_secs());
+        } else if secs > 0.0 {
+            let _ = lib.set_watched(path, false);
+            let _ = lib.set_last_played(path, unix_now_secs());
+        }
     }
 
     /// Save the current playback position (used on pause and every few
@@ -3071,6 +3217,109 @@ impl App {
         let elapsed = self.elapsed_secs();
         self.persist_progress(&info.path, elapsed, total, self.ended);
         self.last_progress_save = Instant::now();
+    }
+
+    /// Queue slot the gapless successor should come from: the next item,
+    /// wrapping under repeat-all, or the current item under repeat-one
+    /// (a seamless loop). `None` at a plain end-of-queue.
+    fn gapless_target_pos(&self) -> Option<usize> {
+        if self.queue.is_empty() || self.queue_pos >= self.queue.len() {
+            return None;
+        }
+        if self.repeat_mode == RepeatMode::One {
+            Some(self.queue_pos)
+        } else if self.queue_pos + 1 < self.queue.len() {
+            Some(self.queue_pos + 1)
+        } else if self.repeat_mode == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Try to queue the next item gaplessly in the audio sink (audio-only
+    /// playback). One attempt per item: probing/spawn failures fall back to
+    /// the ordinary finish→open advance. Video items are never preloaded —
+    /// their decoder restart dominates the gap anyway.
+    fn try_start_gapless(&mut self) {
+        self.gapless_attempted = true;
+        let Some(target_pos) = self.gapless_target_pos() else {
+            return;
+        };
+        let path = self.queue[target_pos].clone();
+        if !path.is_file() {
+            return;
+        }
+        let Some(bin) = decode::resolve() else {
+            return;
+        };
+        let info = decode::probe::probe(&path, &bin);
+        if !info.has_audio || info.has_video || info.duration.is_none() {
+            return;
+        }
+        let total = info.duration.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let saved = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.progress(&path).ok().flatten());
+        let resume = resume_position(saved, total);
+        let track = info.audio_tracks.first().map(|t| t.index);
+        if let Some(audio) = self.audio.as_mut() {
+            if audio
+                .append_next(&path, &bin, info.duration, resume, track, self.speed)
+                .is_ok()
+            {
+                self.gapless_pending = Some(GaplessPending {
+                    target_pos,
+                    info,
+                    resume,
+                });
+            }
+        }
+    }
+
+    /// The audio player promoted its queued successor (current source
+    /// exhausted): swap the UI session to it. The previous item finished
+    /// naturally (watched, progress cleared); playback itself never
+    /// stopped — the mixer is already delivering successor samples.
+    fn complete_gapless_transition(&mut self) {
+        let Some(pending) = self.gapless_pending.take() else {
+            return;
+        };
+        let previous_pos = self.queue_pos;
+        if let Some(prev) = self.info.clone() {
+            self.persist_progress(&prev.path, 0.0, 0.0, true);
+        }
+        let path = pending.info.path.clone();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let embedded = pending.info.subtitle_tracks.clone();
+        let repeat_one = self.repeat_mode == RepeatMode::One && pending.target_pos == previous_pos;
+        self.queue_pos = pending.target_pos;
+        self.info = Some(pending.info);
+        self.surface = Surface::Audio;
+        self.decoder = None;
+        self.texture = None;
+        self.ended = false;
+        self.playing = true;
+        self.gapless_attempted = false;
+        let start_at = pending.resume.unwrap_or(0.0);
+        self.paused_at = start_at;
+        self.anchor = start_at;
+        self.shown = 0;
+        self.last_progress_save = Instant::now();
+        self.path_input = path.display().to_string();
+        self.setup_subtitles_for(&path, &embedded);
+        self.status = if repeat_one {
+            format!("Repeat one — {name}")
+        } else {
+            match pending.resume {
+                Some(t) => format!("Playing {name} — resumed at {}", fmt_secs(t)),
+                None => format!("Playing {name}"),
+            }
+        };
     }
 
     /// Handle the end of the current file: clear its resume point, then
@@ -3390,6 +3639,10 @@ impl App {
         }
         self.decoder = new_decoder;
 
+        // The seek discarded any queued gapless successor (in the core
+        // player too); a fresh preload may be attempted near the new end.
+        self.gapless_pending = None;
+        self.gapless_attempted = false;
         self.frame_dur = scaled_frame_dur(&info, speed);
         self.paused_at = t;
         self.anchor = t;
@@ -3614,7 +3867,45 @@ impl App {
 
         // Audio-only playback: the audio clock drives the timeline; just poll
         // for the end of the stream and keep repainting the time readout.
+        // Gapless: near the end, queue the successor in the same sink; when
+        // the current source exhausts the mixer hands over seamlessly and
+        // we just swap the UI session to match.
         if self.decoder.is_none() {
+            let mut transitioned = false;
+            if let Some(audio) = self.audio.as_mut() {
+                transitioned = audio.poll_gapless_transition();
+            }
+            if transitioned {
+                self.complete_gapless_transition();
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            // A queued successor that never takes over (current source
+            // somehow not ending) must not wedge end-of-track handling:
+            // after a grace period, abandon it and finish normally.
+            let pending_secs = self
+                .audio
+                .as_ref()
+                .and_then(|a| a.gapless_pending_secs());
+            if self.gapless_pending.is_some() && pending_secs.is_some_and(|s| s > 2.0) {
+                self.gapless_pending = None;
+                self.finish_playback(ctx);
+                return;
+            }
+            // Preload window: last few seconds of the track.
+            if self.gapless_pending.is_none() && !self.gapless_attempted {
+                if let Some(audio) = self.audio.as_ref() {
+                    let total = self
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.duration)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    if total > 0.0 && total - audio.position() <= GAPLESS_PRELOAD_SECS {
+                        self.try_start_gapless();
+                    }
+                }
+            }
             let mut done = false;
             if let Some(audio) = self.audio.as_ref() {
                 let total = self
@@ -3623,7 +3914,12 @@ impl App {
                     .and_then(|i| i.duration)
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
-                done = (total > 0.0 && audio.position() >= total - 0.02) || audio.is_finished();
+                // While a successor is queued, "at the end" is not done:
+                // the promotion above flips tracking first (same-frame
+                // check). The sink also can't be empty with a successor in it.
+                done = self.gapless_pending.is_none()
+                    && ((total > 0.0 && audio.position() >= total - 0.02)
+                        || audio.is_finished());
             }
             if done {
                 self.finish_playback(ctx);
@@ -4502,7 +4798,13 @@ impl App {
                                 (self.audio.as_mut(), chosen)
                             {
                                 match audio.set_track(Some(index)) {
-                                    Ok(()) => self.status = format!("Audio: {label}"),
+                                    Ok(()) => {
+                                        // The switch respawned audio and
+                                        // discarded any gapless successor.
+                                        self.gapless_pending = None;
+                                        self.gapless_attempted = false;
+                                        self.status = format!("Audio: {label}");
+                                    }
                                     Err(e) => {
                                         // Keep the picker honestly showing
                                         // the track that is actually playing.
@@ -5093,10 +5395,11 @@ impl App {
         let avail_w = ui.available_width();
         let header_needle = self.search.trim().to_lowercase();
         let header_kind = self.kind_filter;
+        let header_continue = self.continue_only;
         let visible_count = (0..self.entries.len())
-            .filter(|&i| self.entry_visible(i, &header_needle, header_kind))
+            .filter(|&i| self.entry_visible(i, &header_needle, header_kind, header_continue))
             .count();
-        let filtered = !header_needle.is_empty() || header_kind.is_some();
+        let filtered = !header_needle.is_empty() || header_kind.is_some() || header_continue;
         let n_folders = self.folders.len();
         let count_text = if filtered {
             format!("{} of {}", visible_count, self.entries.len())
@@ -5197,10 +5500,17 @@ impl App {
                 ("Episodes", Some(MediaKind::Episode)),
                 ("Audio", Some(MediaKind::Audio)),
             ] {
-                let selected = self.kind_filter == filter;
+                let selected = self.kind_filter == filter && !self.continue_only;
                 if chip(ui, label, selected, true).clicked() {
                     self.kind_filter = filter;
+                    self.continue_only = false;
                 }
+            }
+            if chip(ui, "Continue", self.continue_only, true)
+                .on_hover_text("Only films/tracks you started but haven't finished")
+                .clicked()
+            {
+                self.continue_only = !self.continue_only;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -5323,8 +5633,105 @@ impl App {
         // Recompute after the header widgets so search/kind edits apply to
         // the grid on the very same frame.
         let needle = self.search.trim().to_lowercase();
+
+        // Continue Watching shelf: in-progress items, most recently played
+        // first. Only in the unfiltered browse view (the Continue chip and
+        // search already narrow the grid below to the same set).
+        let mut strip_poster_wanted: Vec<PathBuf> = Vec::new();
+        let mut strip_poster_new: Vec<PathBuf> = Vec::new();
+        let mut strip_clicked: Option<PathBuf> = None;
+        if self.kind_filter.is_none() && !self.continue_only && needle.is_empty() {
+            let continue_indices = continue_entry_indices(&self.entries);
+            if !continue_indices.is_empty() {
+                let frame = self.poster_frame;
+                ui.label(
+                    RichText::new("CONTINUE WATCHING")
+                        .size(10.5)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("continue-watching")
+                    .max_height(112.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            for &idx in &continue_indices {
+                                let entry = &self.entries[idx];
+                                if self.poster_textures.contains_key(&entry.path) {
+                                    self.poster_last_used.insert(entry.path.clone(), frame);
+                                } else if self.poster_paths.get(&entry.path) != Some(&None) {
+                                    strip_poster_wanted.push(entry.path.clone());
+                                    if !self.poster_pending.contains(&entry.path) {
+                                        self.poster_pending.insert(entry.path.clone());
+                                        strip_poster_new.push(entry.path.clone());
+                                    }
+                                }
+                                let tex = self.poster_textures.get(&entry.path);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(150.0, 106.0), Sense::click());
+                                let mini_poster = Rect::from_min_size(rect.min, vec2(150.0, 72.0));
+                                paint_cover(
+                                    ui.painter(),
+                                    mini_poster,
+                                    tex,
+                                    Rounding::same(8.0),
+                                    poster_color(entry),
+                                );
+                                if let Some(frac) = progress_fraction(entry) {
+                                    let track = Rect::from_min_size(
+                                        pos2(mini_poster.left(), mini_poster.bottom() - 4.0),
+                                        vec2(mini_poster.width(), 4.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        track,
+                                        Rounding::ZERO,
+                                        Color32::from_black_alpha(140),
+                                    );
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            track.min,
+                                            vec2(track.width() * frac, 4.0),
+                                        ),
+                                        Rounding::ZERO,
+                                        ACCENT,
+                                    );
+                                }
+                                let title_galley = fit_line(
+                                    ui.painter(),
+                                    &entry.title,
+                                    FontId::proportional(12.0),
+                                    146.0,
+                                );
+                                ui.painter().galley(
+                                    rect.min + vec2(0.0, 76.0),
+                                    title_galley,
+                                    TEXT,
+                                );
+                                let total = entry.effective_duration_secs().unwrap_or(0.0);
+                                let left = (total - entry.progress_secs.unwrap_or(0.0)).max(0.0);
+                                ui.painter().text(
+                                    rect.min + vec2(0.0, 94.0),
+                                    Align2::LEFT_TOP,
+                                    format!("{} left", fmt_secs(left)),
+                                    FontId::proportional(10.5),
+                                    TEXT_MUTED,
+                                );
+                                if resp.clicked() {
+                                    strip_clicked = Some(entry.path.clone());
+                                }
+                                resp.on_hover_text(card_tooltip(entry));
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+        }
+
         let visible_count = (0..self.entries.len())
-            .filter(|&i| self.entry_visible(i, &needle, self.kind_filter))
+            .filter(|&i| self.entry_visible(i, &needle, self.kind_filter, self.continue_only))
             .count();
         if visible_count == 0 {
             if let Some(worker) = &self.poster_worker {
@@ -5384,6 +5791,7 @@ impl App {
                         .clicked()
                         {
                             self.kind_filter = None;
+                            self.continue_only = false;
                         }
                     },
                 );
@@ -5399,18 +5807,21 @@ impl App {
             // are handed to the background worker after the scroll area; the
             // UI thread never touches poster image files itself, so scrolling
             // stays smooth even on a slow HDD.
-            let mut wanted_now: Vec<PathBuf> = Vec::new();
-            let mut new_requests: Vec<PathBuf> = Vec::new();
+            // Seeded with any Continue-shelf poster requests from above so
+            // the worker's wanted-set includes shelf art this frame.
+            let mut wanted_now: Vec<PathBuf> = std::mem::take(&mut strip_poster_wanted);
+            let mut new_requests: Vec<PathBuf> = std::mem::take(&mut strip_poster_new);
 
             let order = self.display_order().to_vec();
             let kind_filter = self.kind_filter;
+            let continue_only = self.continue_only;
             // Filter once, then virtualize the grid: only cards in the visible
             // rows (plus one row of overscan) allocate widgets, run context
             // menus, or request artwork. A 5,000-film library therefore costs
             // the same per frame as a 50-film one.
             let visible_indices: Vec<usize> = order
                 .into_iter()
-                .filter(|&idx| self.entry_visible(idx, &needle, kind_filter))
+                .filter(|&idx| self.entry_visible(idx, &needle, kind_filter, continue_only))
                 .collect();
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -5507,6 +5918,25 @@ impl App {
                                     menu_action = Some(CardAction::Play(e.path.clone()));
                                     ui.close_menu();
                                 }
+                                let watched_label = if e.watched {
+                                    "Mark as not watched"
+                                } else {
+                                    "Mark as watched"
+                                };
+                                if button_full(
+                                    ui,
+                                    watched_label,
+                                    Some(Icon::Check),
+                                    BtnKind::Ghost,
+                                    true,
+                                    mw,
+                                )
+                                .clicked()
+                                {
+                                    menu_action =
+                                        Some(CardAction::SetWatched(e.path.clone(), !e.watched));
+                                    ui.close_menu();
+                                }
                                 let scrape_btn = button_full(
                                     ui,
                                     "Scrape from TMDB…",
@@ -5600,7 +6030,49 @@ impl App {
                     ui.ctx().copy_text(path.display().to_string());
                     self.status = "Path copied.".into();
                 }
+                Some(CardAction::SetWatched(path, watched)) => {
+                    let name = self
+                        .entries
+                        .iter()
+                        .find(|e| e.path == path)
+                        .map(|e| e.title.clone())
+                        .unwrap_or_default();
+                    let result = self.library.as_mut().map(|lib| {
+                        lib.set_watched(&path, watched)?;
+                        if watched {
+                            // A watched film has no resume point: it leaves
+                            // the Continue shelf immediately.
+                            lib.set_progress(&path, 0.0)?;
+                        }
+                        Ok::<(), oxide_core::LibError>(())
+                    });
+                    match result {
+                        Some(Ok(())) => {
+                            if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
+                                e.watched = watched;
+                                if watched {
+                                    e.progress_secs = None;
+                                }
+                            }
+                            self.status = format!(
+                                "{name}: {}",
+                                if watched {
+                                    "marked as watched"
+                                } else {
+                                    "marked as not watched"
+                                }
+                            );
+                        }
+                        Some(Err(e)) => {
+                            self.status = format!("Could not update watched state: {e}");
+                        }
+                        None => {}
+                    }
+                }
                 None => {}
+            }
+            if let Some(path) = strip_clicked.take() {
+                self.play_from_library(ui.ctx(), &path);
             }
         }
     }
@@ -5803,6 +6275,32 @@ fn paint_card(
             Icon::Play,
             Rect::from_center_size(c + vec2(1.5, 0.0), vec2(22.0, 22.0)),
             Color32::WHITE,
+        );
+    }
+
+    // In-progress bar along the poster's bottom edge (Kodi-style).
+    if let Some(frac) = progress_fraction(entry) {
+        let track = Rect::from_min_size(
+            pos2(poster.left(), poster.bottom() - 4.0),
+            vec2(poster.width(), 4.0),
+        );
+        painter.rect_filled(track, Rounding::ZERO, Color32::from_black_alpha(140));
+        let fill = Rect::from_min_size(track.min, vec2(track.width() * frac, 4.0));
+        painter.rect_filled(fill, Rounding::ZERO, ACCENT);
+    }
+
+    // Watched badge, bottom-right: green disc with a dark check.
+    if entry.watched {
+        let c = pos2(poster.right() - 17.0, poster.bottom() - 18.0);
+        painter.circle_filled(c, 11.0, SUCCESS);
+        let check_stroke = Stroke::new(2.2_f32, Color32::from_rgb(10, 26, 18));
+        painter.line_segment(
+            [pos2(c.x - 5.0, c.y), pos2(c.x - 1.0, c.y + 4.0)],
+            check_stroke,
+        );
+        painter.line_segment(
+            [pos2(c.x - 1.0, c.y + 4.0), pos2(c.x + 5.0, c.y - 4.0)],
+            check_stroke,
         );
     }
 
@@ -6400,8 +6898,55 @@ fn card_tooltip(entry: &MediaEntry) -> String {
 
 /// `"★ 8.1 · 2024 · 1:05:00 · 1080p"`-style facts line for a card
 /// (rating/year/duration/resolution, each only when known).
+/// Current Unix time in seconds (0 if the clock pre-dates the epoch).
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Watched fraction (0–1) for the card progress bar, when a resume
+/// position and a positive duration are both known.
+fn progress_fraction(entry: &MediaEntry) -> Option<f32> {
+    let progress = entry.progress_secs?;
+    let total = entry.effective_duration_secs()?;
+    if progress <= 0.0 || total <= 0.0 {
+        None
+    } else {
+        Some(((progress / total) as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// Whether the entry is mid-watch: a saved position that resume would
+/// actually offer (past the opening seconds, before the end margin).
+fn in_progress(entry: &MediaEntry) -> bool {
+    let total = entry.effective_duration_secs().unwrap_or(0.0);
+    resume_position(entry.progress_secs, total).is_some()
+}
+
+/// Entry indices for the Continue Watching shelf: in-progress items,
+/// most recently played first (title breaks ties / untimestamped rows).
+fn continue_entry_indices(entries: &[MediaEntry]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..entries.len())
+        .filter(|&i| in_progress(&entries[i]))
+        .collect();
+    indices.sort_by(|&a, &b| {
+        entries[b]
+            .last_played_at
+            .cmp(&entries[a].last_played_at)
+            .then_with(|| entries[a].title.to_lowercase().cmp(&entries[b].title.to_lowercase()))
+    });
+    indices
+}
+
 fn card_facts(entry: &MediaEntry) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if entry.watched {
+        parts.push("Watched".to_string());
+    } else if let Some(frac) = progress_fraction(entry) {
+        parts.push(format!("{}% watched", (frac * 100.0).round() as i64));
+    }
     if let Some(rating) = entry.rating {
         parts.push(format!("★ {rating:.1}"));
     }
@@ -6503,6 +7048,14 @@ fn effective_volume(volume: f32, muted: bool) -> f32 {
     }
 }
 
+/// Whether `path` is an `.m3u` / `.m3u8` playlist (by extension).
+fn is_playlist_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .map(|e| e == "m3u" || e == "m3u8")
+        .unwrap_or(false)
+}
+
 /// Whether `path` looks like a subtitle sidecar (by extension).
 fn is_subtitle_path(path: &Path) -> bool {
     path.extension()
@@ -6590,6 +7143,9 @@ fn subtitle_auto_select(media: &Path, tracks: &[SubtitleTrack]) -> usize {
     }
     let prefixed = format!("{stem}.");
     for (i, track) in tracks.iter().enumerate() {
+        if track.stream_index.is_some() {
+            continue; // embedded tracks have their own auto-select rule
+        }
         let track_stem = track
             .path
             .file_stem()
@@ -7084,6 +7640,7 @@ mod tests {
         let track = |name: &str| SubtitleTrack {
             path: PathBuf::from(name),
             label: name.to_string(),
+            stream_index: None,
         };
         // Unrelated folder subtitle ranked first: must NOT auto-select.
         let tracks = vec![track("Other Film.srt"), track("Another.srt")];
@@ -7095,6 +7652,15 @@ mod tests {
         let tracks = vec![track("My Movie (2020).srt"), track("My Movie (2020).eng.srt")];
         assert_eq!(subtitle_auto_select(media, &tracks), 1);
         assert_eq!(subtitle_auto_select(media, &[]), 0);
+        // Embedded tracks are never auto-selected by the external rule
+        // (they follow the default/forced disposition rule instead), even
+        // though their path is the media file itself.
+        let embedded = vec![SubtitleTrack {
+            path: media.to_path_buf(),
+            label: "Embedded · eng · subrip".to_string(),
+            stream_index: Some(2),
+        }];
+        assert_eq!(subtitle_auto_select(media, &embedded), 0);
     }
 
     #[test]
@@ -7281,12 +7847,12 @@ mod tests {
         render(&mut app, &ctx, &input);
         assert_eq!(
             (0..app.entries.len())
-                .filter(|&i| app.entry_visible(i, "zzz-no-such-title", None))
+                .filter(|&i| app.entry_visible(i, "zzz-no-such-title", None, false))
                 .count(),
             0
         );
-        assert!(app.entry_visible(1, "bravo", None), "haystack match");
-        assert!(app.entry_visible(0, "1999", None), "year match via haystack");
+        assert!(app.entry_visible(1, "bravo", None, false), "haystack match");
+        assert!(app.entry_visible(0, "1999", None, false), "year match via haystack");
 
         // Empty library state (fresh app over an empty in-memory library).
         let mut empty_app = App::default();
@@ -7918,6 +8484,240 @@ mod tests {
         assert_ne!(app.sub_selected, 0, "dropped subtitle is selected");
         assert_eq!(app.sub_cues.len(), 1);
         assert_eq!(app.sub_cues[0].text, "Dropped cue");
+        app.stop_playback();
+    }
+
+    #[test]
+    fn continue_helpers_rank_in_progress_by_last_played() {
+        let mut entries = vec![
+            MediaEntry {
+                path: PathBuf::from("C:/v/A.mkv"),
+                title: "Alpha".into(),
+                duration_secs: Some(6000.0),
+                progress_secs: Some(3000.0),
+                last_played_at: 100,
+                ..MediaEntry::default()
+            },
+            MediaEntry {
+                path: PathBuf::from("C:/v/B.mkv"),
+                title: "Bravo".into(),
+                duration_secs: Some(6000.0),
+                progress_secs: Some(5990.0), // 10s from the end: inside the margin
+                last_played_at: 900,
+                ..MediaEntry::default()
+            },
+            MediaEntry {
+                path: PathBuf::from("C:/v/C.mkv"),
+                title: "Charlie".into(),
+                duration_secs: Some(6000.0),
+                progress_secs: Some(1200.0),
+                last_played_at: 500,
+                watched: false,
+                ..MediaEntry::default()
+            },
+            MediaEntry {
+                path: PathBuf::from("C:/v/D.mkv"),
+                title: "Delta".into(),
+                duration_secs: Some(6000.0),
+                watched: true,
+                ..MediaEntry::default()
+            },
+        ];
+        entries[2].progress_secs = Some(120.0);
+        assert!(in_progress(&entries[0]));
+        assert!(!in_progress(&entries[1]), "near-end position is not resumable");
+        assert!(in_progress(&entries[2]));
+        assert!(!in_progress(&entries[3]), "watched with no position is finished");
+        assert_eq!(progress_fraction(&entries[0]), Some(0.5));
+        assert_eq!(progress_fraction(&entries[3]), None);
+        // Most recently played first: Charlie (500) before Alpha (100).
+        assert_eq!(continue_entry_indices(&entries), vec![2, 0]);
+        // Facts line advertises state for tooltips/menus.
+        assert!(card_facts(&entries[3]).starts_with("Watched"), "{}", card_facts(&entries[3]));
+        assert!(card_facts(&entries[0]).starts_with("50% watched"), "{}", card_facts(&entries[0]));
+    }
+
+    #[test]
+    fn natural_end_marks_watched_and_clears_progress() {
+        let sample = sample_clip();
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![sample.clone()], 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+        app.library
+            .as_mut()
+            .expect("library")
+            .set_progress(&sample, 240.0)
+            .expect("seed progress");
+
+        app.finish_playback(&ctx);
+        let lib = app.library.as_ref().expect("library");
+        assert!(lib.is_watched(&sample).expect("watched readable"), "natural end marks watched");
+        assert_eq!(lib.progress(&sample).expect("progress"), None, "resume point cleared");
+        app.stop_playback();
+    }
+
+    #[test]
+    fn library_ui_renders_continue_watching_shelf() {
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        app.entries = vec![
+            MediaEntry {
+                path: PathBuf::from("C:/v/Halfway.mkv"),
+                title: "Halfway Film".into(),
+                duration_secs: Some(6000.0),
+                progress_secs: Some(3000.0),
+                last_played_at: 1000,
+                ..MediaEntry::default()
+            },
+            MediaEntry {
+                path: PathBuf::from("C:/v/Done.mkv"),
+                title: "Done Film".into(),
+                duration_secs: Some(6000.0),
+                watched: true,
+                ..MediaEntry::default()
+            },
+        ];
+        app.search_index = app.entries.iter().map(search_haystack).collect();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1100.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.library_ui(ui));
+        });
+        assert!(!out.shapes.is_empty(), "library with shelf painted something");
+        // The Continue filter narrows to the in-progress entry only.
+        assert!(app.entry_visible(0, "", None, true), "in-progress visible under Continue");
+        assert!(!app.entry_visible(1, "", None, true), "watched not under Continue");
+    }
+
+    #[test]
+    fn dropped_playlist_expands_into_the_queue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sample = sample_clip();
+        let first = dir.path().join("a.mp4");
+        let second = dir.path().join("b.mp4");
+        std::fs::copy(&sample, &first).expect("copy first");
+        std::fs::copy(&sample, &second).expect("copy second");
+        let playlist = dir.path().join("list.m3u8");
+        std::fs::write(
+            &playlist,
+            "#EXTM3U\n#EXTINF:5,First\na.mp4\n#EXTINF:5,Second\nb.mp4\n",
+        )
+        .expect("write playlist");
+
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1100.0, 720.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(playlist),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_dropped_files(ctx));
+        assert_eq!(app.queue, vec![first, second], "playlist expanded in order");
+        assert_eq!(app.queue_pos, 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+        app.stop_playback();
+    }
+
+    #[test]
+    fn embedded_default_subtitle_track_auto_selects_and_extracts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = decode::resolve().expect("ffmpeg resolves");
+        let srt = sample_clip().with_file_name("sample.srt");
+        let out = dir.path().join("with_subs.mkv");
+        let status = std::process::Command::new(&bin.ffmpeg)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(sample_clip())
+            .arg("-i")
+            .arg(&srt)
+            .args(["-map", "0", "-map", "1:0", "-c", "copy", "-c:s", "srt"])
+            .args(["-metadata:s:s:0", "language=eng"])
+            .args(["-disposition:s:0", "default"])
+            .arg(&out)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "fixture mux succeeded");
+
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![out.clone()], 0);
+        assert!(matches!(app.surface, Surface::Video), "status: {}", app.status);
+        let embedded_pos = app
+            .sub_tracks
+            .iter()
+            .position(|t| t.stream_index.is_some())
+            .expect("embedded track listed in the picker");
+        assert!(
+            app.sub_tracks[embedded_pos].label.starts_with("Embedded"),
+            "label: {}",
+            app.sub_tracks[embedded_pos].label
+        );
+        assert_eq!(
+            app.sub_selected,
+            embedded_pos + 1,
+            "default-disposition embedded track auto-selected (no external match)"
+        );
+        assert_eq!(app.sub_cues.len(), 2, "embedded cues extracted: {status:?}");
+        assert!(app.sub_cues[0].text.contains("Subtitle overlay test"));
+        app.stop_playback();
+    }
+
+    #[test]
+    fn gapless_audio_transition_advances_the_queue_without_ending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tune = sample_clip().with_file_name("tune.flac");
+        assert!(tune.is_file(), "flac fixture present at {}", tune.display());
+        let first = dir.path().join("a.flac");
+        let second = dir.path().join("b.flac");
+        std::fs::copy(&tune, &first).expect("copy first");
+        std::fs::copy(&tune, &second).expect("copy second");
+
+        let mut app = App::default();
+        app.library = Some(Library::open_in_memory().expect("in-memory library"));
+        let ctx = egui::Context::default();
+        app.open_queued(&ctx, vec![first, second.clone()], 0);
+        assert!(matches!(app.surface, Surface::Audio), "status: {}", app.status);
+        let total = app
+            .info
+            .as_ref()
+            .and_then(|i| i.duration)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        assert!(total > 2.0, "fixture duration {total}");
+
+        // Jump into the preload window; stepping should queue the successor
+        // and hand over without ever entering the ended state.
+        app.seek_to(total - 1.0).expect("seek near end");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            app.step_playback(&ctx);
+            if app.queue_pos == 1 {
+                break;
+            }
+            assert!(!app.ended, "gapless handover must not end playback");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.queue_pos, 1, "advanced gaplessly to the second track");
+        assert_eq!(app.info.as_ref().map(|i| i.path.clone()), Some(second));
+        assert!(app.playing, "still playing after the handover");
+        assert!(app.gapless_pending.is_none());
+        let pos = app.elapsed_secs();
+        assert!(pos < 2.5, "successor position near its start, got {pos}");
         app.stop_playback();
     }
 }

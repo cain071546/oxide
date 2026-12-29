@@ -462,6 +462,47 @@ fn cancelled_scan_reports_cancelled_and_cancelled_rescan_never_prunes() {
 }
 
 #[test]
+fn watched_and_last_played_roundtrip_through_entries() {
+    let mut lib = Library::open_in_memory().expect("library opens");
+    let film = Path::new("C:/Films/Watched Film.mkv");
+    let mut entry = sample_entry(film, "Watched Film");
+    lib.upsert(&mut entry).expect("seed entry");
+    assert!(!entry.watched && entry.progress_secs.is_none() && entry.last_played_at == 0);
+
+    lib.set_watched(film, true).expect("mark watched");
+    lib.set_last_played(film, 1_700_000_000).expect("stamp last played");
+    lib.set_progress(film, 321.0).expect("save progress");
+
+    let loaded = lib.find_by_path(film).expect("lookup").expect("present");
+    assert!(loaded.watched, "watched survives a reload");
+    assert_eq!(loaded.progress_secs, Some(321.0));
+    assert_eq!(loaded.last_played_at, 1_700_000_000);
+    assert!(lib.is_watched(film).expect("is_watched"));
+
+    // all() bulk-loads the same state.
+    let all = lib.all().expect("all");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].watched);
+    assert_eq!(all[0].progress_secs, Some(321.0));
+    assert_eq!(all[0].last_played_at, 1_700_000_000);
+
+    // A rescan-style upsert (fresh entry, no playback fields) preserves
+    // the stored watched/progress markers on read-back.
+    let mut rescanned = sample_entry(film, "Watched Film");
+    lib.upsert(&mut rescanned).expect("rescan upsert");
+    assert!(rescanned.watched, "rescan keeps watched");
+    assert_eq!(rescanned.progress_secs, Some(321.0));
+
+    // Clearing works, and removal clears everything.
+    lib.set_watched(film, false).expect("unwatch");
+    assert!(!lib.is_watched(film).expect("is_watched"));
+    lib.set_watched(film, true).expect("rewatch");
+    assert!(lib.remove(film).expect("remove"));
+    assert!(!lib.is_watched(film).expect("watched cleared"));
+    assert_eq!(lib.progress(film).expect("progress cleared"), None);
+}
+
+#[test]
 fn two_connections_to_one_library_file_see_each_other() {
     // Background scans open a second connection to the same file: writes
     // through one handle must become visible (and not lock-error) on the other.
