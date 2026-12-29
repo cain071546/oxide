@@ -1,5 +1,7 @@
 # Oxide
 
+![Oxide library view with poster art loaded](assets/screenshot.webp)
+
 A local-first, Kodi-flavored media player in Rust. FFmpeg for decode, egui for the UI, rodio for audio, SQLite for the library. The only network feature is the opt-in TMDB scraper.
 
 - `oxide-core` — decode pipeline, metadata/NFO, library store, optional TMDB scraper (no UI deps)
